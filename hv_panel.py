@@ -20,6 +20,12 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
+ARENA_RESERVE = int(CFG.get('arena_reserve', 30) or 30)   # 竞技场体力保底（满级 14 场约 27 点）
+VERSION = '0.0.4'
+
+
+def _grind_floor():
+    return max(MIN_STAMINA, ARENA_RESERVE)
 try:
     ZH_NAMES = json.loads((HERE / 'items_zh.json').read_text(encoding='utf-8'))
 except Exception:
@@ -1178,8 +1184,8 @@ def run_grindfest(world='main'):
         if _stop.get(world):
             break
         st = fetch_status()
-        if st.get('stamina') is not None and st['stamina'] <= MIN_STAMINA:
-            log('体力 %s 已到阈值，结束压榨界' % st['stamina'])
+        if st.get('stamina') is not None and st['stamina'] <= _grind_floor():
+            log('体力 %s 已到下限 %d（min_stamina/竞技场保底），结束压榨界' % (st['stamina'], _grind_floor()))
             break
         do_repair()
         page_html = _bot.req('/?s=Battle&ss=gr')
@@ -1531,7 +1537,7 @@ td.qty{text-align:right}
 #cfg-msg{font-size:12px;color:var(--green)}
 </style></head><body>
 <header class="topbar">
-  <div class="brand"><span class="logo">HV</span><div><div class="title">HentaiVerse 挂机</div><div class="sub">自动战斗控制面板</div></div></div>
+  <div class="brand"><span class="logo">HV</span><div><div class="title">HentaiVerse 挂机</div><div class="sub">自动战斗控制面板 · <span id="ver"></span></div></div></div>
   <nav class="accttabs" id="acctTabs"></nav>
   <div class="userchip"><span id="who"></span><button class="btn ghost" id="btnOut">退出</button></div>
 </header>
@@ -1607,6 +1613,7 @@ td.qty{text-align:right}
         <label>proxy（HV 请求代理）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>eh_proxy（e-hentai.org 代理：Dawn / GP 行情）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>min_stamina（体力阈值）</label><input id="cfg-min" type="number" min="0" max="99">
+        <label>arena_reserve（竞技场体力保底：压榨界不会把体力打到这个值以下）</label><input id="cfg-res" type="number" min="0" max="99">
         <label>auto_loop（连续模式：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -1645,6 +1652,7 @@ function cur(){return S.accts.find(a=>a.id===S.sel)||S.accts[0]||null;}
 async function refresh(){
  try{
   const d=await jget('/api/state');S.accts=d.accounts||[];
+  if(d.version)$('ver').textContent='v'+d.version;
   if(!S.accts.find(a=>a.id===S.sel)){S.sel=(S.accts[0]||{}).id||'';if(S.sel)localStorage.setItem('hv_acct',S.sel);}
   renderTabs();
   const a=cur();if(!a)return;
@@ -1685,7 +1693,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-res').value=c.arena_reserve??30;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -1710,6 +1718,7 @@ $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cooki
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
  const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),
+  arena_reserve:Number($('cfg-res').value||30),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -1852,15 +1861,17 @@ class H(BaseHTTPRequestHandler):
                               'total': {'credits': t.get('credits', 0), 'exp': t.get('exp', 0),
                                         'wins': t.get('wins', 0), 'losses': t.get('losses', 0),
                                         'cycles': t.get('cycles', 0), 'since': t.get('since', '')}})
-            self._json({'accounts': accts, 'options': OPTIONS, 'logs': _logs[-80:]})
+            self._json({'accounts': accts, 'options': OPTIONS, 'logs': _logs[-80:], 'version': VERSION})
         elif u.path == '/api/drops':
             a = self._acct_or_first(qs)
             self._json(a['drops'] if a else {})
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'arena_reserve', 'auto_loop', 'character'):
                 out[k] = c.get(k)
+            if not out.get('arena_reserve'):
+                out['arena_reserve'] = 30
             out['accounts'] = [{'id': a['id'], 'name': a['name'],
                                 'cookie_set': bool(a['cookie']),
                                 'cookie_tail': (a['cookie'][-10:] if a['cookie'] else ''),
@@ -1970,7 +1981,7 @@ class H(BaseHTTPRequestHandler):
             self._json({'ok': True})
         elif self.path == '/api/config':
             try:
-                global MIN_STAMINA
+                global MIN_STAMINA, ARENA_RESERVE
                 new = dict(CFG)
                 for k in ('proxy', 'eh_proxy', 'character'):
                     if k in data and isinstance(data[k], str):
@@ -1978,6 +1989,11 @@ class H(BaseHTTPRequestHandler):
                 if 'min_stamina' in data:
                     try:
                         new['min_stamina'] = int(data['min_stamina'])
+                    except Exception:
+                        pass
+                if 'arena_reserve' in data:
+                    try:
+                        new['arena_reserve'] = int(data['arena_reserve'])
                     except Exception:
                         pass
                 if 'auto_loop' in data:
@@ -2028,6 +2044,7 @@ class H(BaseHTTPRequestHandler):
                 CFG.clear()
                 CFG.update(new)
                 MIN_STAMINA = int(CFG.get('min_stamina', 70))
+                ARENA_RESERVE = int(CFG.get('arena_reserve', 30) or 30)
                 _init_accounts()
                 for _a in ACCOUNTS.values():
                     _a['bot'].cookie = _a['cookie']

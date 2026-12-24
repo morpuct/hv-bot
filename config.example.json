@@ -3,12 +3,14 @@
     {
       "id": "a1",
       "name": "主号",
-      "cookie": "ipb_member_id=...; ipb_pass_hash=...; ipb_session_id=...; sk=...; cf_clearance=..."
+      "cookie": "ipb_member_id=...; ipb_pass_hash=...; ipb_session_id=...; sk=...; cf_clearance=...",
+      "enabled": true
     }
   ],
   "proxy": "http://127.0.0.1:8080",
   "character": "",
   "min_stamina": 70,
+  "arena_reserve": 30,
   "riddle": {
     "enabled": false,
     "base_url": "http://127.0.0.1:8000/v1",
