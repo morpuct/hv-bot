@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.5'
+VERSION = '0.0.6'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -41,12 +41,33 @@ def arena_need(level):
 def _arena_of(level):
     cnt, rnd, need = arena_need(level)
     return {'level': int(level or 1), 'count': cnt, 'rounds': rnd,
-            'cost': round(rnd * 0.03, 2), 'need': need}
+            'cost': round(rnd * 0.03, 2), 'need': need,
+            'min': MIN_STAMINA, 'floor': MIN_STAMINA + need}
 
 
 def _grind_floor():
+    """压榨界下限 = min_stamina + 当天竞技场体力保底（在阈值之上再加）"""
     lv = (_state.get('stats') or {}).get('level') or 0
-    return max(MIN_STAMINA, _arena_of(lv)['need'] if lv else 0)
+    return MIN_STAMINA + (_arena_of(lv)['need'] if lv else 0)
+
+
+DAWN_HOLD_MIN = 120   # Dawn(08:00) 前 120 分钟起不再打压榨界，让体力攒到 min_stamina + 竞技场保底
+
+
+def _minutes_to_dawn():
+    """距下一次 00:00 UTC（北京 08:00 Dawn）还有多少分钟"""
+    now = time.time()
+    nxt = (int(now) // 86400 + 1) * 86400
+    return (nxt - now) / 60.0
+
+
+def _wait_dawn(world, poll=30):
+    """等到 Dawn（08:00）为止，每 30 秒看有没有被叫停"""
+    while not _stop.get(world):
+        if _minutes_to_dawn() <= 1:
+            return True
+        time.sleep(poll)
+    return False
 try:
     ZH_NAMES = json.loads((HERE / 'items_zh.json').read_text(encoding='utf-8'))
 except Exception:
@@ -1262,7 +1283,7 @@ def _cycle_pass(world='main'):
     log('状态：体力 %s / 等级 %s / 难度 %s / CR %s / 令牌 %s / 可用经验 %s' % (
         st.get('stamina'), st.get('level'), st.get('difficulty'),
         st.get('credits'), st.get('tokens'), st.get('exp')))
-    if st.get('stamina') is not None and st['stamina'] <= MIN_STAMINA:
+    if st.get('stamina') is not None and st['stamina'] <= _grind_floor():
         _today = time.strftime('%Y-%m-%d', time.gmtime())
         if _totals.get('arena_day') != _today and (st.get('stamina') or 0) >= 2:
             log('体力 %s 低于阈值，但今日竞技场未打（每日 08:00 刷新）→ 先打竞技场' % st.get('stamina'))
@@ -1271,7 +1292,7 @@ def _cycle_pass(world='main'):
             auto_equip()
             _totals['arena_day'] = _today
             save_totals()
-        log('体力低于 %d，本轮跳过' % MIN_STAMINA)
+        log('体力低于下限 %d（min_stamina %d + 竞技场保底 %d），本轮跳过' % (_grind_floor(), MIN_STAMINA, _grind_floor() - MIN_STAMINA))
         w['status'] = '体力不足，跳过'
         return
     log('战前检查：加点 / 修装备 / 药品 / 换装')
@@ -1298,11 +1319,18 @@ def _cycle_pass(world='main'):
         elif w.get('arena_won'):
             maybe_raise_difficulty()
         st = fetch_status()
-        if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA:
+        if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA and _minutes_to_dawn() > DAWN_HOLD_MIN:
             log('有鲜血令牌 %s，进浴血擂台' % st['tokens'])
             do_bloodring(world)
             do_repair()
-        if not _stop.get(world) and (st.get('stamina') or 0) > MIN_STAMINA:
+        if not _stop.get(world) and (st.get('stamina') or 0) > _grind_floor():
+            if _minutes_to_dawn() <= DAWN_HOLD_MIN:
+                log('距 8:00 竞技场刷新 %.0f 分钟，先不打压榨界：把体力攒到 min %d + 保底 %d = %d' % (
+                    _minutes_to_dawn(), MIN_STAMINA, _grind_floor() - MIN_STAMINA, _grind_floor()))
+                do_repair()
+                auto_equip()
+                w['status'] = '等 Dawn'
+                return
             run_grindfest(world)
         do_repair()
         auto_equip()
@@ -1343,6 +1371,7 @@ def run_cycle(world='main'):
     w['status'] = '运行中'
     _stop[world] = False
     loop_on = bool(CFG.get('auto_loop', True))
+    zero = 0
     try:
         while True:
             _cycle_pass(world)
@@ -1355,14 +1384,24 @@ def run_cycle(world='main'):
                 break
             if not loop_on:
                 break
+            if w.get('status') == '等 Dawn':
+                log('等 8:00 竞技场刷新（攒体力到 %d）' % _grind_floor())
+                if not _wait_dawn(world):
+                    break
+                continue
             if w.get('status') == '体力不足，跳过' or (_cycle['wins'] + _cycle['losses'] == 0):
                 log('连续模式：本轮没打成（体力不足），等回复')
-                if not _wait_stamina(world, MIN_STAMINA):
+                if not _wait_stamina(world, _grind_floor()):
                     break
                 continue
             if _cycle['cr'] + _cycle['exp'] <= 0:
-                log('本轮 CR/EXP 无收益，停止连续运行')
-                break
+                zero += 1
+                log('本轮 CR/EXP 无收益（连续 %d/3 轮）' % zero)
+                if zero >= 3:
+                    log('连续 3 轮无收益，停止连续运行')
+                    break
+            else:
+                zero = 0
             try:
                 st = fetch_status()
             except Exception as e:
@@ -1372,9 +1411,9 @@ def run_cycle(world='main'):
                 log('连续模式：继续打')
                 continue
             stam = st.get('stamina')
-            if stam is not None and stam < MIN_STAMINA:
-                log('连续模式：体力 %s < %d，等回复' % (stam, MIN_STAMINA))
-                if not _wait_stamina(world, MIN_STAMINA):
+            if stam is not None and stam < _grind_floor():
+                log('连续模式：体力 %s < 下限 %d，等回复' % (stam, _grind_floor()))
+                if not _wait_stamina(world, _grind_floor()):
                     break
             else:
                 log('连续模式：体力 %s 充足，继续下一轮' % stam)
@@ -1682,7 +1721,7 @@ async function refresh(){
   $('v-diff').textContent=st.difficulty??'-';$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
-  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界不会把体力打到 '+a.arena.need+' 以下';
+  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界下限 = min_stamina('+a.arena.min+') + '+a.arena.need+' = '+a.arena.floor+'（8:00 前 2 小时停刷攒体力）';
   $('btnStart').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);
