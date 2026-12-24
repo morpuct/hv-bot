@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.7'
+VERSION = '0.0.8'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -284,6 +284,7 @@ def add_drop(kind, name, count=1):
     if kind == 'cr':
         _drops['credits'] += count
         _totals['credits'] += count
+        _totals['bal_gain'] = _totals.get('bal_gain', 0) + count
     elif kind == 'exp':
         _drops['exp'] += count
         _totals['exp'] += count
@@ -293,6 +294,35 @@ def add_drop(kind, name, count=1):
         _totals['items'] += count
         _cycle['drops'] += count
     save_drops()
+    save_totals()
+
+
+def _ledger(st=None):
+    """余额差记账：战斗日志之外的收入（Dawn 奖励/卖店等）并入累计获得，花费记 spent；净变化=余额-起始余额"""
+    if st is None:
+        st = _state.get('stats') or {}
+    c = st.get('credits')
+    if c is None:
+        return
+    if not _totals.get('start_credits'):
+        _totals['start_credits'] = c
+    prev = _totals.get('last_balance')
+    if prev is None:
+        _totals['last_balance'] = c
+        save_totals()
+        return
+    delta = c - prev
+    gained = _totals.get('bal_gain', 0) or 0
+    other = delta - gained
+    if other > 0:
+        _totals['other_credits'] = _totals.get('other_credits', 0) + other
+        _totals['credits'] = _totals.get('credits', 0) + other
+        _roll_drops()
+        _drops['credits'] = _drops.get('credits', 0) + other
+    elif other < 0:
+        _totals['spent'] = _totals.get('spent', 0) + (-other)
+    _totals['last_balance'] = c
+    _totals['bal_gain'] = 0
     save_totals()
 
 
@@ -467,6 +497,8 @@ def send_report(world='main', error=None, force=False):
             if v is not None and st.get(_k) is None:
                 st[_k] = v
     st = {k: v for k, v in st.items() if v is not None}
+    if st.get('credits') is not None:
+        _ledger(st)
     lvl = st.get('level') or _state['stats'].get('level')
     diff = st.get('difficulty') or _state['stats'].get('difficulty')
     diff = DIFF_NAMES.get(diff, diff) if isinstance(diff, int) else diff
@@ -499,11 +531,17 @@ def send_report(world='main', error=None, force=False):
             except Exception:
                 return '-'
             return ('%.1f kGP' % (v / 1000.0)) if v >= 1000 else ('%d GP' % int(v))
-        lines.append('GP 估算（1kGP=%s CR）：今日 CR 可换 %s ｜ 持有 CR 可换 %s ｜ 累计 CR 可换 %s' % (
+        lines.append('GP 估算（1kGP=%s CR）：今日获得可换 %s ｜ 当前余额可换 %s ｜ 累计获得可换 %s' % (
             rate, _gp(_drops.get('credits', 0)), _gp(cr), _gp(_totals.get('credits', 0))))
     lines.append('累计：CR +%s ｜ EXP +%s ｜ 掉落 %s 件 ｜ 胜负 %d/%d ｜ 跑 %d 轮（自 %s）' % (
         _kfmt(_totals.get('credits', 0)), _kfmt(_totals.get('exp', 0)), _kfmt(_totals.get('items', 0)),
         _totals.get('wins', 0), _totals.get('losses', 0), _totals.get('cycles', 0), _totals.get('since') or '-'))
+    sc = _totals.get('start_credits')
+    if sc is not None and cr is not None:
+        net = cr - sc
+        lines.append('净变化：%s（起始 %s → 现在 %s ｜ 累计花费 %s ｜ 统计外收入 %s）' % (
+            ('+' if net >= 0 else '') + _kfmt(net), _kfmt(sc), _kfmt(cr),
+            _kfmt(_totals.get('spent', 0)), _kfmt(_totals.get('other_credits', 0))))
     extra = []
     if tokens is not None:
         extra.append('鲜血令牌 %s' % tokens)
@@ -1278,6 +1316,7 @@ def _cycle_pass(world='main'):
     trigger_dawn()
     st = fetch_status()
     _state['stats'].update({k: v for k, v in st.items() if v is not None})
+    _ledger()
     if st.get('in_battle'):
         log('检测到进行中的战斗（第 %s / %s 回合），继续打' % (st.get('battle_round'), st.get('battle_rounds')))
         html = _bot.req('/?s=Battle&ss=ar')
@@ -1449,6 +1488,7 @@ def _worker():
             _use(aid)
             st = fetch_status()
             _state['stats'].update({k: v for k, v in st.items() if v is not None})
+            _ledger()
             _state['updated'] = int(time.time())
             log('已登录，状态已读取')
         except Exception as e:
@@ -1488,6 +1528,7 @@ def _worker():
                     _use(aid)
                     st = fetch_status()
                     _state['stats'].update({k: v for k, v in st.items() if v is not None})
+                    _ledger()
                     _state['updated'] = int(time.time())
                 except Exception as e:
                     pass
@@ -1647,7 +1688,8 @@ td.qty{text-align:right}
       <h3>收益</h3>
       <div class="minirow"><span>本轮</span><span id="r-cyc">-</span></div>
       <div class="minirow"><span>今日</span><span id="r-day">-</span></div>
-      <div class="minirow"><span>累计</span><span id="r-tot">-</span></div>
+      <div class="minirow"><span>累计获得</span><span id="r-tot">-</span></div>
+      <div class="minirow"><span>净变化（相对起始）</span><span id="r-net">-</span></div>
       <div class="gp" id="gpbox">GP 行情加载中…</div>
     </div>
     <div class="card">
@@ -1743,6 +1785,7 @@ async function refresh(){
   $('r-cyc').textContent=a.cycle?`胜负 ${a.cycle.wins}/${a.cycle.losses} · CR +${fmt(a.cycle.cr)} · EXP +${fmt(a.cycle.exp)} ｜ 掉落 ${a.cycle.drops||0}`:'-';
   $('r-day').textContent=a.today?`CR +${fmt(a.today.credits)} · EXP +${fmt(a.today.exp)} · 掉落 ${fmt(a.today.items)}`:'-';
   $('r-tot').textContent=a.total?`CR +${fmt(a.total.credits)} · 胜负 ${a.total.wins}/${a.total.losses} · 轮 ${a.total.cycles}（自 ${a.total.since||'-'}）`:'-';
+  $('r-net').textContent=(a.total&&a.total.start_credits!=null)?`${a.total.net>=0?'+':''}${fmt(a.total.net)}（起始 ${fmt(a.total.start_credits)} · 花费 ${fmt(a.total.spent||0)} · 统计外收入 ${fmt(a.total.other_credits||0)}）`:'-';
  }catch(e){}
 }
 async function loadDrops(){
@@ -1762,7 +1805,7 @@ async function loadGp(force){
   const d=await jget('/api/gp?'+q);const t=d.rate||{};const avg=t.avg;
   if(!avg){$('gpbox').textContent='GP 行情暂无';return;}
   const f=c=>{const v=Number(c||0)*1000/avg;return v>=1000?(v/1000).toFixed(1)+' kGP':Math.round(v)+' GP';};
-  $('gpbox').innerHTML=`<b>GP 行情</b>（24h 均价 ${avg} CR/kGP ｜ 低 ${t.low} ｜ 高 ${t.high}）<br>今日 CR 可换 <b>${f(d.day_cr)}</b> ｜ 持有 CR 可换 <b>${f(d.credits)}</b> ｜ 累计 CR 可换 <b>${f(d.total_cr)}</b><br><span style="color:var(--muted)">手动挂单参考：买单 200 / 卖单 205（1% 手续费）</span>`;
+  $('gpbox').innerHTML=`<b>GP 行情</b>（24h 均价 ${avg} CR/kGP ｜ 低 ${t.low} ｜ 高 ${t.high}）<br>今日获得可换 <b>${f(d.day_cr)}</b> ｜ 当前余额可换 <b>${f(d.credits)}</b> ｜ 累计获得可换 <b>${f(d.total_cr)}</b><br><span style="color:var(--muted)">手动挂单参考：买单 200 / 卖单 205（1% 手续费）</span>`;
  }catch(e){$('gpbox').textContent='GP 行情加载失败';}
 }
 async function loadCfg(){
@@ -1936,7 +1979,12 @@ class H(BaseHTTPRequestHandler):
                                         'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values())},
                               'total': {'credits': t.get('credits', 0), 'exp': t.get('exp', 0),
                                         'wins': t.get('wins', 0), 'losses': t.get('losses', 0),
-                                        'cycles': t.get('cycles', 0), 'since': t.get('since', '')}})
+                                        'cycles': t.get('cycles', 0), 'since': t.get('since', ''),
+                                        'start_credits': t.get('start_credits'),
+                                        'spent': t.get('spent', 0),
+                                        'other_credits': t.get('other_credits', 0),
+                                        'net': ((a['state']['stats'].get('credits') or 0)
+                                                - (t.get('start_credits') or 0))}})
             self._json({'accounts': accts, 'options': OPTIONS, 'logs': _logs[-80:], 'version': VERSION})
         elif u.path == '/api/drops':
             a = self._acct_or_first(qs)
