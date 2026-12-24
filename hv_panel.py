@@ -43,7 +43,8 @@ _drops = {'day': '', 'items': {}, 'items_isekai': {}, 'credits': 0, 'exp': 0}
 
 TOTALS_PATH = HERE / 'totals.json'
 _totals = {'credits': 0, 'exp': 0, 'items': 0, 'wins': 0, 'losses': 0, 'cycles': 0,
-           'since': '', 'last_level': 0, 'last_report_day': '', 'last_dawn_day': ''}
+           'since': '', 'last_level': 0, 'last_report_day': '', 'last_dawn_day': '',
+           'arena_day': ''}
 _cycle = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': ''}
 
 OPTIONS = {'auto_clean': True, 'headless': True, 'tower': False,
@@ -1235,6 +1236,14 @@ def _cycle_pass(world='main'):
         st.get('stamina'), st.get('level'), st.get('difficulty'),
         st.get('credits'), st.get('tokens'), st.get('exp')))
     if st.get('stamina') is not None and st['stamina'] <= MIN_STAMINA:
+        _today = time.strftime('%Y-%m-%d', time.gmtime())
+        if _totals.get('arena_day') != _today and (st.get('stamina') or 0) >= 2:
+            log('体力 %s 低于阈值，但今日竞技场未打（每日 08:00 刷新）→ 先打竞技场' % st.get('stamina'))
+            run_arena(world)
+            do_repair()
+            auto_equip()
+            _totals['arena_day'] = _today
+            save_totals()
         log('体力低于 %d，本轮跳过' % MIN_STAMINA)
         w['status'] = '体力不足，跳过'
         return
@@ -1254,6 +1263,8 @@ def _cycle_pass(world='main'):
             log('加点检查失败: %s' % e)
     do_repair()
     run_arena(world)
+    _totals['arena_day'] = time.strftime('%Y-%m-%d', time.gmtime())
+    save_totals()
     if not _stop.get(world):
         if w.get('arena_defeat'):
             maybe_lower_difficulty()
