@@ -1,0 +1,6 @@
+config.json
+drops.json
+bot.log
+__pycache__/
+*.pyc
+*.bak*
