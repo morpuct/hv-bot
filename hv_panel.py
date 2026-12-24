@@ -1303,7 +1303,7 @@ def _wait_stamina(world, need, poll=600):
         if st.get('in_battle'):
             return True
         stam = st.get('stamina')
-        if stam is None or stam >= need:
+        if stam is None or stam > need:
             log('体力回到 %s，继续连续运行' % stam)
             return True
         log('连续模式：体力 %s < %s，继续等（每小时 +1）' % (stam, need))
