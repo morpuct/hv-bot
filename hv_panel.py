@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.6'
+VERSION = '0.0.7'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -260,7 +260,20 @@ def load_drops():
         pass
 
 
+def _roll_drops(d=None):
+    """跨日清空今日掉落（读取/推送前先调，避免今天还没掉东西时显示昨天的数）"""
+    d = _drops if d is None else d
+    today = time.strftime('%Y-%m-%d')
+    if d.get('day') != today:
+        d['day'] = today
+        d['items'] = {}
+        d['items_isekai'] = {}
+        d['credits'] = 0
+        d['exp'] = 0
+
+
 def add_drop(kind, name, count=1):
+    _roll_drops()
     today = time.strftime('%Y-%m-%d')
     if _drops.get('day') and _drops['day'] != today:
         _drops['day'] = today
@@ -442,6 +455,7 @@ def send_report(world='main', error=None, force=False):
     if not force and not error and _totals.get('last_report_day') == today:
         log('今日战报已推送过，本轮不再重复推送')
         return
+    _roll_drops()
     w = _state['worlds'].get(world) or {}
     try:
         st = fetch_status() or {}
@@ -1911,6 +1925,7 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/state':
             accts = []
             for a in ACCOUNTS.values():
+                _roll_drops(a['drops'])
                 d = a['drops']
                 t = a['totals']
                 accts.append({'id': a['id'], 'name': a['name'], 'worlds': a['state']['worlds'],
@@ -1925,6 +1940,8 @@ class H(BaseHTTPRequestHandler):
             self._json({'accounts': accts, 'options': OPTIONS, 'logs': _logs[-80:], 'version': VERSION})
         elif u.path == '/api/drops':
             a = self._acct_or_first(qs)
+            if a:
+                _roll_drops(a['drops'])
             self._json(a['drops'] if a else {})
         elif u.path == '/api/config':
             c = CFG
