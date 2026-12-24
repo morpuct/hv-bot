@@ -2,6 +2,7 @@
 """HV 自动战斗控制面板（AJAX 版：所有读写走 fetch/request，不再整页跳转 + sleep）"""
 import hmac
 import json
+import math
 import os
 import queue
 import re
@@ -20,12 +21,32 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-ARENA_RESERVE = int(CFG.get('arena_reserve', 30) or 30)   # 竞技场体力保底（满级 14 场约 27 点）
-VERSION = '0.0.4'
+VERSION = '0.0.5'
+
+# 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
+ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
+               (70, 20), (80, 25), (90, 30), (100, 35), (110, 40), (120, 45),
+               (130, 50), (140, 55), (150, 60), (165, 65), (180, 70), (200, 75),
+               (225, 80), (300, 90), (400, 95), (500, 100)]
+
+
+def arena_need(level):
+    """按等级算当天竞技场体力：可用场数、回合数、保底体力（只按回合 0.03，无进场费）"""
+    lv = int(level or 1)
+    rows = [r for r in ARENA_TABLE if r[0] <= lv][-14:]
+    rounds = sum(r[1] for r in rows)
+    return len(rows), rounds, max(2, int(math.ceil(rounds * 0.03)) + 1)
+
+
+def _arena_of(level):
+    cnt, rnd, need = arena_need(level)
+    return {'level': int(level or 1), 'count': cnt, 'rounds': rnd,
+            'cost': round(rnd * 0.03, 2), 'need': need}
 
 
 def _grind_floor():
-    return max(MIN_STAMINA, ARENA_RESERVE)
+    lv = (_state.get('stats') or {}).get('level') or 0
+    return max(MIN_STAMINA, _arena_of(lv)['need'] if lv else 0)
 try:
     ZH_NAMES = json.loads((HERE / 'items_zh.json').read_text(encoding='utf-8'))
 except Exception:
@@ -1553,6 +1574,7 @@ td.qty{text-align:right}
         <div class="stat"><div class="k">可用经验</div><div class="v small" id="v-exp">-</div></div>
         <div class="stat"><div class="k">鲜血令牌</div><div class="v small" id="v-tok">-</div></div>
       </div>
+      <div class="hint" id="arena-hint" style="margin-top:10px"></div>
     </div>
     <div class="card">
       <h3>主世界战斗</h3>
@@ -1613,7 +1635,6 @@ td.qty{text-align:right}
         <label>proxy（HV 请求代理）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>eh_proxy（e-hentai.org 代理：Dawn / GP 行情）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>min_stamina（体力阈值）</label><input id="cfg-min" type="number" min="0" max="99">
-        <label>arena_reserve（竞技场体力保底：压榨界不会把体力打到这个值以下）</label><input id="cfg-res" type="number" min="0" max="99">
         <label>auto_loop（连续模式：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -1661,6 +1682,7 @@ async function refresh(){
   $('v-diff').textContent=st.difficulty??'-';$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
+  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界不会把体力打到 '+a.arena.need+' 以下';
   $('btnStart').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);
@@ -1693,7 +1715,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-res').value=c.arena_reserve??30;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -1718,7 +1740,6 @@ $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cooki
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
  const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),
-  arena_reserve:Number($('cfg-res').value||30),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -1856,6 +1877,7 @@ class H(BaseHTTPRequestHandler):
                 accts.append({'id': a['id'], 'name': a['name'], 'worlds': a['state']['worlds'],
                               'stats': a['state']['stats'], 'updated': a['state']['updated'],
                               'cycle': a['cycle'],
+                              'arena': _arena_of(a['state']['stats'].get('level')),
                               'today': {'credits': d.get('credits', 0), 'exp': d.get('exp', 0),
                                         'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values())},
                               'total': {'credits': t.get('credits', 0), 'exp': t.get('exp', 0),
@@ -1868,10 +1890,8 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'arena_reserve', 'auto_loop', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'character'):
                 out[k] = c.get(k)
-            if not out.get('arena_reserve'):
-                out['arena_reserve'] = 30
             out['accounts'] = [{'id': a['id'], 'name': a['name'],
                                 'cookie_set': bool(a['cookie']),
                                 'cookie_tail': (a['cookie'][-10:] if a['cookie'] else ''),
@@ -1981,7 +2001,7 @@ class H(BaseHTTPRequestHandler):
             self._json({'ok': True})
         elif self.path == '/api/config':
             try:
-                global MIN_STAMINA, ARENA_RESERVE
+                global MIN_STAMINA
                 new = dict(CFG)
                 for k in ('proxy', 'eh_proxy', 'character'):
                     if k in data and isinstance(data[k], str):
@@ -1989,11 +2009,6 @@ class H(BaseHTTPRequestHandler):
                 if 'min_stamina' in data:
                     try:
                         new['min_stamina'] = int(data['min_stamina'])
-                    except Exception:
-                        pass
-                if 'arena_reserve' in data:
-                    try:
-                        new['arena_reserve'] = int(data['arena_reserve'])
                     except Exception:
                         pass
                 if 'auto_loop' in data:
@@ -2044,7 +2059,6 @@ class H(BaseHTTPRequestHandler):
                 CFG.clear()
                 CFG.update(new)
                 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-                ARENA_RESERVE = int(CFG.get('arena_reserve', 30) or 30)
                 _init_accounts()
                 for _a in ACCOUNTS.values():
                     _a['bot'].cookie = _a['cookie']

@@ -26,7 +26,6 @@
   "proxy": "http://127.0.0.1:8080",
   "character": "",
   "min_stamina": 70,
-  "arena_reserve": 30,
   "riddle": {
     "enabled": false,
     "base_url": "http://127.0.0.1:8000/v1",
@@ -47,7 +46,7 @@
 }
 ```
 
-- `min_stamina` 体力阈值；`arena_reserve` 竞技场体力保底（压榨界不把体力打到这个值以下；满级 14 场约 27 点，默认 30）。
+- `min_stamina` 体力阈值。竞技场体力保底不用配：按当前等级查表自动算（可用场数×回合×0.03，取整+1；满级 14 场 890 回合约 27 点），压榨界下限 = max(min_stamina, 这个保底)。
 - `accounts`：账号列表 `[{id,name,cookie,enabled}]`，一个号一套 cookie；旧配置只有单个 `eh_cookie` 会自动迁移成 `accounts[0]`。每个账号有自己的 `drops_<id>.json` / `totals_<id>.json`。
 - `cookie`：登录 e-hentai 后 F12 的整个 Cookie 串。浏览器登录 e-hentai 后 F12 → 网络 → 任意请求的 `Cookie` 整串（HttpOnly，`document.cookie` 看不到）。HV 登录只认这个。
 - `proxy`：HTTP 代理；海外直连可留空。
