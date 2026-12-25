@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.3'
+VERSION = '0.2.4'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1620,6 +1620,7 @@ def fight(list_path, battle_html, world='main'):
         tgt = targets[0] if targets else 1
         use_potion = bool(potion_skill and hp_pct is not None and hp_pct <= POTION_HP_LOW
                           and (turns - last_potion_turn) >= 3 and potions_used < 8)
+        hp_before = hp_pct
         if use_potion:
             body = {'type': 'battle', 'method': 'action', 'token': token,
                     'mode': 'items', 'target': 0, 'skill': potion_skill}
@@ -1650,7 +1651,7 @@ def fight(list_path, battle_html, world='main'):
         if use_potion:
             potions_used += 1
             last_potion_turn = turns
-            log('HP %.0f%% → 喝 Health Potion（本场第 %d 瓶）' % ((hp_pct or 0) * 100, potions_used))
+            log('HP %.0f%% → 喝 Health Potion（本场第 %d 瓶），喝完 HP %.0f%%' % ((hp_before or 0) * 100, potions_used, (hp_pct or 0) * 100))
         tl = ' '.join(logs[-30:])
         if 'have been defeated' in tl or 'You were defeated' in tl:
             log('战斗失败')
@@ -2029,14 +2030,24 @@ def _worker():
 
 
 
+def _run_at_min():
+    """每日自动运行时间（北京时间 HH:MM → 分钟数），config.run_at 默认 08:00"""
+    m = re.match(r'^\s*(\d{1,2}):(\d{2})\s*$', str(CFG.get('run_at') or '08:00'))
+    if not m:
+        return 8 * 60
+    return min(23, int(m.group(1))) * 60 + min(59, int(m.group(2)))
+
+
 def _scheduler():
-    """每天北京时间 08:00 自动跑一轮主世界"""
+    """每天北京时间 config.run_at（默认 08:00）自动跑一轮主世界"""
     last_day = ''
     while True:
         try:
             lt = time.localtime(time.time() + 8 * 3600)
             day = time.strftime('%Y-%m-%d', lt)
-            if lt.tm_hour == 8 and lt.tm_min < 5 and day != last_day:
+            cur_min = lt.tm_hour * 60 + lt.tm_min
+            tgt = _run_at_min()
+            if tgt <= cur_min < tgt + 5 and day != last_day:
                 last_day = day
                 for _aid in list(ACCOUNTS):
                     _a = ACCOUNTS[_aid]
@@ -2046,7 +2057,7 @@ def _scheduler():
                         _a['state']['worlds']['main']['running'] = True
                         _a['state']['worlds']['main']['status'] = '排队中'
                         _commands.put((_aid, 'main'))
-                log('定时任务：08:00 自动执行（全部账号）')
+                log('定时任务：%s 自动执行（全部账号）' % (CFG.get('run_at') or '08:00'))
             time.sleep(30)
         except Exception:
             time.sleep(60)
@@ -2244,6 +2255,7 @@ td.qty{text-align:right}
         <label id="crfloor-label">总余额保留线（cr_floor）</label><input id="cfg-crfloor" type="number" min="0" step="50">
         <div class="hint" id="spend-hint" style="margin:-4px 0 8px"></div>
         <label>状态轮询间隔（poll_sec，秒：等体力/空闲时多久抓一次状态）</label><input id="cfg-poll" type="number" min="30" max="3600" step="30">
+        <label>每日自动运行时间（run_at，HH:MM，北京时间：到点自动跑一轮；不连续模式就靠它）</label><input id="cfg-runat" type="time">
         <label>连续模式（auto_loop：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle.enabled）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -2326,7 +2338,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-dailyfloor').value=c.daily_floor??0;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-dailyfloor').value=c.daily_floor??0;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;$('cfg-runat').value=c.run_at||'08:00';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -2367,7 +2379,7 @@ function accRow(a){
 $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cookie_set:false}));};
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
- const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),daily_floor:Number($('cfg-dailyfloor').value||0),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),
+ const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),daily_floor:Number($('cfg-dailyfloor').value||0),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),run_at:($('cfg-runat').value||'08:00'),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -2547,8 +2559,10 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'daily_floor', 'spend_mode', 'poll_sec', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'daily_floor', 'spend_mode', 'poll_sec', 'run_at', 'character'):
                 out[k] = c.get(k)
+            if not re.match(r'^\d{1,2}:\d{2}$', str(out.get('run_at') or '')):
+                out['run_at'] = '08:00'
             out['cr_floor'] = int(c.get('cr_floor', 200) or 0)
             out['daily_floor'] = _daily_floor()
             out['poll_sec'] = _poll_sec()
@@ -2720,6 +2734,12 @@ class H(BaseHTTPRequestHandler):
                         new['poll_sec'] = max(30, min(3600, int(data['poll_sec'])))
                     except Exception:
                         pass
+                if 'run_at' in data:
+                    _ra = str(data.get('run_at') or '').strip()
+                    if re.match(r'^\d{1,2}:\d{2}$', _ra):
+                        _h, _m = [int(x) for x in _ra.split(':')]
+                        if 0 <= _h < 24 and 0 <= _m < 60:
+                            new['run_at'] = '%02d:%02d' % (_h, _m)
                 accs_in = data.get('accounts')
                 if isinstance(accs_in, list):
                     old = {a['id']: a for a in _acct_list()}
