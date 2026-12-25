@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.10'
+VERSION = '0.0.11'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -46,9 +46,17 @@ def _arena_of(level):
 
 
 def _grind_floor():
-    """压榨界下限 = min_stamina + 当天竞技场体力保底（在阈值之上再加）"""
+    """压榨界下限：
+    - 今天竞技场还没打：min_stamina + 竞技场保底（保证今天能打完）
+    - 今天竞技场已打完：min_stamina 起；越接近 08:00 Dawn 越抬高（按 1 点/小时回复倒推），
+      保证明天 08:00 开打竞技场时体力 ≥ min_stamina + 保底"""
     lv = (_state.get('stats') or {}).get('level') or 0
-    return MIN_STAMINA + (_arena_of(lv)['need'] if lv else 0)
+    need = _arena_of(lv)['need'] if lv else 0
+    today = time.strftime('%Y-%m-%d', time.gmtime())
+    if _totals.get('arena_day') != today:
+        return MIN_STAMINA + need
+    hours = _minutes_to_dawn() / 60.0
+    return max(MIN_STAMINA, int(math.ceil(MIN_STAMINA + need - hours)))
 
 
 DAWN_HOLD_MIN = 120   # Dawn(08:00) 前 120 分钟起不再打压榨界，让体力攒到 min_stamina + 竞技场保底
@@ -1416,18 +1424,11 @@ def _cycle_pass(world='main'):
             maybe_raise_difficulty()
         st = fetch_status()
         _sync_stats(st)
-        if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA and _minutes_to_dawn() > DAWN_HOLD_MIN:
+        if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA:
             log('有鲜血令牌 %s，进浴血擂台' % st['tokens'])
             do_bloodring(world)
             do_repair()
         if not _stop.get(world) and (st.get('stamina') or 0) > _grind_floor():
-            if _minutes_to_dawn() <= DAWN_HOLD_MIN:
-                log('距 8:00 竞技场刷新 %.0f 分钟，先不打压榨界：把体力攒到 min %d + 保底 %d = %d' % (
-                    _minutes_to_dawn(), MIN_STAMINA, _grind_floor() - MIN_STAMINA, _grind_floor()))
-                do_repair()
-                auto_equip()
-                w['status'] = '等 Dawn'
-                return
             run_grindfest(world)
         do_repair()
         auto_equip()
@@ -1819,7 +1820,7 @@ async function refresh(){
   $('v-diff').textContent=st.difficulty??'-';$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
-  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界下限 = min_stamina('+a.arena.min+') + '+a.arena.need+' = '+a.arena.floor+'（8:00 前 2 小时停刷攒体力）';
+  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界下限：今天未打竞技场时 = '+a.arena.min+'+'+a.arena.need+'='+a.arena.floor+'；今天打完后回到 '+a.arena.min+'，临近 8:00 自动抬回 '+a.arena.floor+'（按 1 点/小时倒推）';
   $('btnStart').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);
