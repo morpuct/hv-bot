@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.9'
+VERSION = '0.0.10'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1238,7 +1238,8 @@ def fight(list_path, battle_html, world='main'):
         if 'You are Victorious' in tl or 'Victorious' in tl:
             comp = resp.get('pane_completion') or ''
             if 'battle_continue' in comp or 'btcp' in comp:
-                # 还有下一轮：重新 GET 战斗页拿新 token
+                # 还有下一轮：先把这一回合的 EXP/CR/掉落记账，再重新 GET 战斗页拿新 token
+                parse_results(logs)
                 nxt = _bot.req('/')
                 m2 = re.search(r'var battle_token\s*=\s*"([^"]+)"', nxt)
                 if m2:
