@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.8'
+VERSION = '0.1.9'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -2107,9 +2107,9 @@ td.qty{text-align:right}
         <label>HV 请求代理（proxy）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>e-hentai 代理（eh_proxy：Dawn 奖励 / GP 行情用）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>体力阈值（min_stamina）</label><input id="cfg-min" type="number" min="0" max="99">
-        <label>花钱控制方式（spend_mode）</label><select id="cfg-spendmode"><option value="daily">按当天余额控制（daily：今天赚的 − 今天已花）</option><option value="total">按总余额控制（total：余额 − cr_floor）</option><option value="both">两者都看，取更严（both）</option></select>
-        <label>总余额保留线（cr_floor：只在 spend_mode=total/both 时生效）</label><input id="cfg-crfloor" type="number" min="0" step="50">
-        <div class="hint" style="margin:-4px 0 8px">今日可花额度显示在首页「今日」那行。</div>
+        <label>花钱控制方式（spend_mode）</label><select id="cfg-spendmode" onchange="updSpendUi()"><option value="daily">按当天余额控制（daily：今天赚的 − 今天已花）</option><option value="total">按总余额控制（total：余额 − cr_floor）</option><option value="both">两者都看，取更严（both）</option></select>
+        <label id="crfloor-label">总余额保留线（cr_floor）</label><input id="cfg-crfloor" type="number" min="0" step="50">
+        <div class="hint" id="spend-hint" style="margin:-4px 0 8px"></div>
         <label>连续模式（auto_loop：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle.enabled）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -2191,7 +2191,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-spendmode').value=c.spend_mode||'daily';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -2199,6 +2199,22 @@ async function loadCfg(){
  const au=c.auth||{};$('cfg-user').value=au.username||'';$('cfg-pass').value='';$('cfg-pass').placeholder=au.password_set?'已设置，留空不改':'';
  const el=$('accList');el.innerHTML='';
  for(const a of (c.accounts||[])) el.appendChild(accRow(a));
+}
+function updSpendUi(){
+ const m=$('cfg-spendmode').value, lb=$('crfloor-label'), inp=$('cfg-crfloor'), h=$('spend-hint');
+ if(m==='daily'){
+  lb.textContent='总余额保留线（cr_floor，当前按当天余额控制 → 这一项不生效）';
+  inp.disabled=true; inp.style.opacity=.45;
+  h.textContent='当前规则：今日可花 = 今天赚的 CR − 今天已花（保证日净增长 ≥ 0）。今日可花额度显示在首页「今日」那行。';
+ }else if(m==='total'){
+  lb.textContent='总余额保留线（cr_floor，当前按总余额控制 → 生效：可花 = 余额 − cr_floor）';
+  inp.disabled=false; inp.style.opacity=1;
+  h.textContent='当前规则：今日可花 = 总余额 − cr_floor。今日可花额度显示在首页「今日」那行。';
+ }else{
+  lb.textContent='总余额保留线（cr_floor，当前两者取严 → 生效）';
+  inp.disabled=false; inp.style.opacity=1;
+  h.textContent='当前规则：今日可花 = min(今天赚的 CR − 今天已花, 总余额 − cr_floor)。今日可花额度显示在首页「今日」那行。';
+ }
 }
 function accRow(a){
  const d=document.createElement('div');d.className='accrow';d.dataset.id=a.id||'';
