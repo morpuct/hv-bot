@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.11'
+VERSION = '0.1.0'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -59,7 +59,15 @@ def _grind_floor():
     return max(MIN_STAMINA, int(math.ceil(MIN_STAMINA + need - hours)))
 
 
-DAWN_HOLD_MIN = 120   # Dawn(08:00) 前 120 分钟起不再打压榨界，让体力攒到 min_stamina + 竞技场保底
+DAWN_HOLD_MIN = 120   # 旧固定 hold（0.0.11 起已由动态下限取代，仅保留常量）
+
+
+def _cr_floor():
+    """CR 保留线：余额低于它就不买材料/药，除非买完仍在这条线以上（config.cr_floor，默认 200）"""
+    try:
+        return int(CFG.get('cr_floor', 200) or 0)
+    except Exception:
+        return 200
 
 
 def _minutes_to_dawn():
@@ -713,44 +721,78 @@ def buy_item(item_id, count, flt='ma'):
 
 
 def do_repair():
-    """修理已装备的损坏装备；缺 scrap 就去 Item Shop 买（100 CR/个）再修"""
+    """修理已装备的损坏装备。页面 eqitems 有每件所需 scrap 数、itemdata 有库存：
+    只按缺口买（100 CR/个）；余额扣除保留线 cr_floor（默认 200）后不够就只修买得起的件，避免把 CR 花光"""
     try:
         url = '/?s=Bazaar&ss=am&screen=repair&filter=equipped'
         html = _bot.req(url)
         tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
         if not tok:
             return
-        types = {}
-        for blk in re.split(r'<tr class="eqtplabel">', html)[1:]:
-            m = re.match(r'\s*<td[^>]*>([^<]+)</td>', blk)
-            tp = m.group(1).strip() if m else ''
-            for eid in re.findall(r'name="eqids\[\]"[^>]*value="(\d+)"', blk):
-                types[eid] = tp
-        ids = sorted(types)
+        eqitems = {}
+        m_eq = re.search(r'eqitems\s*=\s*(\{.*?\});', html, re.S)
+        if m_eq:
+            try:
+                eqitems = json.loads(m_eq.group(1))
+            except Exception:
+                eqitems = {}
+        itemdata = {}
+        m_it = re.search(r'itemdata\s*=\s*(\{.*?\});', html, re.S)
+        if m_it:
+            try:
+                itemdata = json.loads(m_it.group(1))
+            except Exception:
+                itemdata = {}
+        ids = sorted(eqitems.keys())
         if not ids:
             return
+        have = {k: int((v or {}).get('c', 0) or 0) for k, v in itemdata.items()}
+
+        def _need_of(sub):
+            agg = {}
+            for i in sub:
+                for k, v in (((eqitems.get(i) or {}).get('m')) or {}).items():
+                    agg[k] = agg.get(k, 0) + int(v)
+            return agg
+
+        def _cost_of(sub):
+            agg = _need_of(sub)
+            return sum(max(0, v - have.get(k, 0)) * 100 for k, v in agg.items())
+
+        cr = _state['stats'].get('credits') or 0
+        budget = max(0, cr - _cr_floor())
+        sel = ids
+        if _cost_of(sel) > budget:
+            keep = []
+            for i in sel:
+                if _cost_of(keep + [i]) <= budget:
+                    keep.append(i)
+            if not keep:
+                log('修理：缺料且余额 %d（保留线 %d）不够，跳过修理' % (cr, _cr_floor()))
+                return
+            log('修理：余额 %d 有限，只修 %d/%d 件' % (cr, len(keep), len(ids)))
+            sel = keep
+        agg = _need_of(sel)
+        deficit = {k: agg[k] - have.get(k, 0) for k in agg if agg[k] > have.get(k, 0)}
+        if deficit:
+            for k, n in deficit.items():
+                buy_item(int(k), n)
+            log('修理：按缺口买 %s（%d CR）' % (
+                '、'.join('%s×%d' % (SCRAP_NAMES.get(int(k), k), n) for k, n in deficit.items()),
+                sum(deficit.values()) * 100))
+            time.sleep(0.5)
+            html = _bot.req(url)
+            tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
+            if not tok:
+                return
         resp = _bot.req(url, method='POST',
-                        form={'postoken': tok.group(1), 'replace_charms': 'on', 'eqids[]': ids})
+                        form={'postoken': tok.group(1), 'replace_charms': 'on', 'eqids[]': sel})
         if 'enough materials' in text_of(resp).lower():
-            kinds = sorted(set(SCRAP_IDS.get(types.get(i, ''), 60053) for i in ids))
-            for kind in kinds:
-                buy_item(kind, 15)
-            log('修理：缺材料，买 %s' % '、'.join(SCRAP_NAMES[k] + '×15' for k in kinds))
-            html2 = _bot.req(url)
-            tok2 = re.search(r'name="postoken"[^>]*value="([^"]*)"', html2)
-            ids2 = sorted(set(re.findall(r'name="eqids\[\]"[^>]*value="(\d+)"', html2)))
-            if tok2 and ids2:
-                resp2 = _bot.req(url, method='POST',
-                                 form={'postoken': tok2.group(1), 'replace_charms': 'on', 'eqids[]': ids2})
-                if 'enough materials' in text_of(resp2).lower():
-                    log('修理：补了 scrap 仍不够')
-                else:
-                    log('修理：补材料后已修好')
+            log('修理：材料仍不足（购买的 scrap 可能没到）')
         else:
-            log('修理：提交 %d 件装备' % len(ids))
+            log('修理：修好 %d 件' % len(sel))
     except Exception as e:
         log('修理失败: %s' % e)
-
 
 DIFF_NAMES = {1: 'normal', 2: 'hard', 3: 'nightmare', 4: 'hell', 5: 'nintendo', 6: 'iwbth', 7: 'pfudor'}
 QUALITY = {'Crude': 1, 'Fair': 2, 'Average': 3, 'Superior': 4, 'Exquisite': 5,
@@ -1024,15 +1066,10 @@ def check_items():
         log('药品：血药 %d / 蓝药 %d' % (hp, mp))
         cr = _state['stats'].get('credits') or 0
         bought = False
-        if hp < 5 and cr >= 600:
-            n = 10 - hp
+        n = 10 - hp
+        if hp < 5 and n > 0 and cr - n * 50 >= _cr_floor():
             if buy_item(POTION_HP_ID, n, 're'):
                 log('补货：Health Potion ×%d（%d CR）' % (n, n * 50))
-                bought = True
-        if mp < 5 and cr >= 1200:
-            n = 10 - mp
-            if buy_item(POTION_MP_ID, n, 're'):
-                log('补货：Spirit Potion ×%d（%d CR）' % (n, n * 100))
                 bought = True
         if bought:
             time.sleep(0.5)
@@ -1278,7 +1315,10 @@ def run_arena(world='main'):
             ids.append(int(m.group(1)))
     if not ids:
         w['status'] = '无可用竞技场'
-        log('竞技场：没有可打的挑战（可能今日已打完/冷却）')
+        if _totals.get('arena_day') == time.strftime('%Y-%m-%d', time.gmtime()):
+            log('竞技场：今日已打完（arena_day=%s），在冷却中' % _totals.get('arena_day'))
+        else:
+            log('竞技场：当前没有可打的挑战')
         return
     log('竞技场可打: %s' % ids)
     for aid in ids:
@@ -1396,7 +1436,11 @@ def _cycle_pass(world='main'):
             auto_equip()
             _totals['arena_day'] = _today
             save_totals()
-        log('体力低于下限 %d（min_stamina %d + 竞技场保底 %d），本轮跳过' % (_grind_floor(), MIN_STAMINA, _grind_floor() - MIN_STAMINA))
+        if _totals.get('arena_day') == _today:
+            log('体力低于下限 %d（今日竞技场已打完，按 min_stamina %d）' % (_grind_floor(), MIN_STAMINA))
+        else:
+            log('体力低于下限 %d（min_stamina %d + 竞技场保底 %d）' % (
+                _grind_floor(), MIN_STAMINA, _grind_floor() - MIN_STAMINA))
         w['status'] = '体力不足，跳过'
         return
     log('战前检查：加点 / 修装备 / 药品 / 换装')
