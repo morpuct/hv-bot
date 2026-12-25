@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.0.8'
+VERSION = '0.0.9'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -59,6 +59,16 @@ def _minutes_to_dawn():
     now = time.time()
     nxt = (int(now) // 86400 + 1) * 86400
     return (nxt - now) / 60.0
+
+
+def _sync_stats(st=None):
+    """把最新状态（体力/CR/经验等）写回 /api/state（页面实时显示）并记一笔余额账"""
+    if not st:
+        return
+    _state['stats'].update({k: v for k, v in st.items() if v is not None})
+    _state['updated'] = int(time.time())
+    if st.get('credits') is not None:
+        _ledger(st)
 
 
 def _wait_dawn(world, poll=30):
@@ -676,10 +686,10 @@ SCRAP_IDS = {'Leather Armor': 60052, 'Plate Armor': 60053, 'Chain Armor': 60053,
 SCRAP_NAMES = {60051: 'Scrap Cloth', 60052: 'Scrap Leather', 60053: 'Scrap Metal', 60054: 'Scrap Wood'}
 
 
-def buy_item(item_id, count):
+def buy_item(item_id, count, flt='ma'):
     """在 Item Shop 买 count 个 item_id（select_mode=shop_pane）"""
     try:
-        url = '/?s=Bazaar&ss=is&filter=ma'
+        url = '/?s=Bazaar&ss=is&filter=%s' % flt
         html = _bot.req(url)
         tok = re.search(r'name="storetoken"[^>]*value="([^"]*)"', html)
         if not tok:
@@ -989,18 +999,39 @@ def trigger_dawn():
         log('触发 Dawn 失败: %s' % e)
 
 
+POTION_HP_ID = 11195   # Item Shop: Health Potion（50 CR）
+POTION_MP_ID = 11395   # Item Shop: Spirit/Mana Potion（100 CR）
+
+
 def check_items():
-    """读物品页，检查关键回复药数量"""
+    """读物品页，检查关键回复药数量；不足就去 Item Shop 补货"""
     try:
         t = text_of(_bot.req('/?s=Character&ss=it'))
         got = {}
         for m in re.finditer(r'(Health Potion|Mana Potion|Spirit Potion|Health Draught|Mana Draught|Spirit Draught)\s+(\d+)', t):
             got[m.group(1)] = int(m.group(2))
         hp = got.get('Health Potion', 0) + got.get('Health Draught', 0)
-        mp = got.get('Mana Potion', 0) + got.get('Mana Draught', 0)
+        mp = (got.get('Mana Potion', 0) + got.get('Spirit Potion', 0)
+              + got.get('Mana Draught', 0) + got.get('Spirit Draught', 0))
         log('药品：血药 %d / 蓝药 %d' % (hp, mp))
-        if hp < 2:
-            log('药品不足（血药 %d），需要去商店买' % hp)
+        cr = _state['stats'].get('credits') or 0
+        bought = False
+        if hp < 5 and cr >= 600:
+            n = 10 - hp
+            if buy_item(POTION_HP_ID, n, 're'):
+                log('补货：Health Potion ×%d（%d CR）' % (n, n * 50))
+                bought = True
+        if mp < 5 and cr >= 1200:
+            n = 10 - mp
+            if buy_item(POTION_MP_ID, n, 're'):
+                log('补货：Spirit Potion ×%d（%d CR）' % (n, n * 100))
+                bought = True
+        if bought:
+            time.sleep(0.5)
+            try:
+                _sync_stats(fetch_status())
+            except Exception:
+                pass
         return got
     except Exception as e:
         log('读药品失败: %s' % e)
@@ -1245,6 +1276,7 @@ def run_arena(world='main'):
         if _stop.get(world):
             break
         st = fetch_status()
+        _sync_stats(st)
         if st.get('stamina') is not None and st['stamina'] < MIN_STAMINA:
             log('体力 %s < %s，停止竞技场' % (st['stamina'], MIN_STAMINA))
             break
@@ -1278,6 +1310,7 @@ def run_grindfest(world='main'):
         if _stop.get(world):
             break
         st = fetch_status()
+        _sync_stats(st)
         if st.get('stamina') is not None and st['stamina'] <= _grind_floor():
             log('体力 %s 已到下限 %d（min_stamina/竞技场保底），结束压榨界' % (st['stamina'], _grind_floor()))
             break
@@ -1296,10 +1329,20 @@ def run_grindfest(world='main'):
         if _result['defeat']:
             w['grind_defeat'] = True
             _cycle['losses'] += 1
-            log('压榨界失败，降难度（若可降）后继续压榨界')
-            maybe_lower_difficulty()
+            rndn = w.get('round') or 0
+            log('压榨界失败（Grindfest 共 1000 回合、必以倒下/撤退收尾，正常；死亡回合 %d），修装备/换装后继续，不动难度' % rndn)
+            if 0 < rndn < 100:
+                w['short_deaths'] = (w.get('short_deaths') or 0) + 1
+                if w['short_deaths'] >= 2:
+                    log('压榨界连续 %d 场 100 回合内阵亡：装备偏弱，逐件检查换装/修装' % w['short_deaths'])
+                    do_repair()
+                    auto_equip()
+                    w['short_deaths'] = 0
+            else:
+                w['short_deaths'] = 0
         else:
             _cycle['wins'] += 1
+            w['short_deaths'] = 0
     w['status'] = '压榨界完成'
 
 
@@ -1315,8 +1358,7 @@ def _cycle_pass(world='main'):
     _bot.ensure()
     trigger_dawn()
     st = fetch_status()
-    _state['stats'].update({k: v for k, v in st.items() if v is not None})
-    _ledger()
+    _sync_stats(st)
     if st.get('in_battle'):
         log('检测到进行中的战斗（第 %s / %s 回合），继续打' % (st.get('battle_round'), st.get('battle_rounds')))
         html = _bot.req('/?s=Battle&ss=ar')
@@ -1372,6 +1414,7 @@ def _cycle_pass(world='main'):
         elif w.get('arena_won'):
             maybe_raise_difficulty()
         st = fetch_status()
+        _sync_stats(st)
         if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA and _minutes_to_dawn() > DAWN_HOLD_MIN:
             log('有鲜血令牌 %s，进浴血擂台' % st['tokens'])
             do_bloodring(world)
@@ -1408,6 +1451,7 @@ def _wait_stamina(world, need, poll=600):
         except Exception as e:
             log('等待体力时读状态失败: %s' % str(e)[:80])
             continue
+        _sync_stats(st)
         if st.get('in_battle'):
             return True
         stam = st.get('stamina')
@@ -1460,6 +1504,7 @@ def run_cycle(world='main'):
             except Exception as e:
                 log('连续模式读状态失败: %s' % str(e)[:80])
                 break
+            _sync_stats(st)
             if st.get('in_battle'):
                 log('连续模式：继续打')
                 continue
@@ -1487,9 +1532,7 @@ def _worker():
         try:
             _use(aid)
             st = fetch_status()
-            _state['stats'].update({k: v for k, v in st.items() if v is not None})
-            _ledger()
-            _state['updated'] = int(time.time())
+            _sync_stats(st)
             log('已登录，状态已读取')
         except Exception as e:
             log('自动登录失败: %s' % e)
@@ -1527,9 +1570,7 @@ def _worker():
                 try:
                     _use(aid)
                     st = fetch_status()
-                    _state['stats'].update({k: v for k, v in st.items() if v is not None})
-                    _ledger()
-                    _state['updated'] = int(time.time())
+                    _sync_stats(st)
                 except Exception as e:
                     pass
             last = time.time()
