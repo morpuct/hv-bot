@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.7'
+VERSION = '0.1.8'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1331,9 +1331,11 @@ def do_bloodring(world='main'):
 
 
 # ---------- 页面解析 ----------
-def fetch_status():
+def fetch_status(bot=None):
+    """读角色状态；可传指定账号的 bot（HTTP 线程里刷新用）"""
+    b = bot or _bot
     st = {}
-    html = _bot.req('/?s=Battle&ss=ar')
+    html = b.req('/?s=Battle&ss=ar')
     if 'battle_token' in (html or '') or 'textlog' in (html or ''):
         st['in_battle'] = True
         m = re.search(r'Round\s*(\d+)\s*/\s*(\d+)', strip_tags(html))
@@ -1352,14 +1354,14 @@ def fetch_status():
         st['level'] = int(m.group(2))
     # 血之令牌
     try:
-        t2 = text_of(_bot.req('/?s=Battle&ss=rb'))
+        t2 = text_of(b.req('/?s=Battle&ss=rb'))
         m = re.search(r'(\d[\d,]*)\s+tokens?\s+of\s+blood', t2, re.I)
         st['tokens'] = int(m.group(1).replace(',', '')) if m else 0
     except Exception as e:
         log('读令牌失败: %s' % e)
     # 信用点 + 商店页
     try:
-        shop = _bot.req('/?s=Bazaar&ss=is')
+        shop = b.req('/?s=Bazaar&ss=is')
         m = re.search(r'id="networth"[^>]*>(.*?)</div>', shop, re.S)
         if m:
             tt = text_of(m.group(1))
@@ -1370,7 +1372,7 @@ def fetch_status():
         log('读 CR 失败: %s' % e)
     # 可用经验/属性点
     try:
-        ch = _bot.req('/?s=Character&ss=ch')
+        ch = b.req('/?s=Character&ss=ch')
         def _num(elem_id):
             mm = re.search(r'id="%s"[^>]*>(.{0,600})' % elem_id, ch, re.S)
             if not mm:
@@ -2036,6 +2038,7 @@ td.qty{text-align:right}
         <button class="btn green" id="btnStart">启动</button>
         <button class="btn red" id="btnStop" disabled>停止</button>
         <button class="btn ghost" id="btnPush" title="立即把当前状态推送到消息">推送战报</button>
+        <button class="btn ghost" id="btnRfsh" title="立刻去游戏读一次角色状态（体力/CR/经验）">刷新状态</button>
       </div>
       <div class="swrow"><span>自动清理（拆解/修装）</span><button class="sw" id="sw-clean"><i></i></button></div>
       <div class="swrow"><span>自动加点</span><button class="sw" id="sw-attr"><i></i></button></div>
@@ -2239,6 +2242,7 @@ async function loadGear(force){
  }catch(e){$('g-body').innerHTML='<tr><td colspan="8">加载失败</td></tr>';}
 }
 $('btnGear').onclick=()=>loadGear(true);
+$('btnRfsh').onclick=async()=>{const a=cur();if(!a)return;const r=await jget('/api/refresh?acct='+encodeURIComponent(a.id));refresh();if(!r.ok)alert('刷新失败：'+(r.error||''));};
 document.querySelectorAll('.tabs button').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));t.classList.add('on');
   document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='p-'+t.dataset.t));
@@ -2414,6 +2418,18 @@ class H(BaseHTTPRequestHandler):
             au = c.get('auth') or {}
             out['auth'] = {'username': au.get('username', ''), 'password_set': bool(au.get('password'))}
             self._json(out)
+        elif u.path == '/api/refresh':
+            a = self._acct_or_first(qs)
+            if not a:
+                self._json({'ok': False})
+                return
+            try:
+                st = fetch_status(a['bot'])
+                a['state']['stats'].update({k: v for k, v in st.items() if v is not None})
+                a['state']['updated'] = int(time.time())
+                self._json({'ok': True, 'stats': a['state']['stats']})
+            except Exception as e:
+                self._json({'ok': False, 'error': str(e)[:120]})
         elif u.path == '/api/gear':
             a = self._acct_or_first(qs)
             if not a:
