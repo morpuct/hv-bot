@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.4'
+VERSION = '0.2.5'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -2289,6 +2289,9 @@ function renderTabs(){
     el.appendChild(b);
   }
 }
+var DIFF_ZH={normal:'普通',hard:'困难',nightmare:'噩梦',hell:'地狱',nintendo:'任天堂',iwbth:'IWBTH',pfudor:'彩虹小马'};
+var DIFF_MULT={normal:1,hard:2,nightmare:3,hell:5,nintendo:10,iwbth:15,pfudor:20};
+function diffLabel(d){if(!d)return '-';var k=String(d).toLowerCase();if(DIFF_ZH[k])return DIFF_ZH[k]+'（'+d+'）×'+DIFF_MULT[k];return d;}
 function cur(){return S.accts.find(a=>a.id===S.sel)||S.accts[0]||null;}
 
 async function refresh(){
@@ -2300,7 +2303,7 @@ async function refresh(){
   const a=cur();if(!a)return;
   const st=a.stats||{};const w=a.worlds.main||{};
   $('v-cr').textContent=fmt(st.credits);$('v-lv').textContent=st.level??'-';$('v-st').textContent=st.stamina??'-';
-  $('v-diff').textContent=st.difficulty??'-';$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
+  $('v-diff').textContent=diffLabel(st.difficulty);$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
   if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界下限：今天未打竞技场时 = '+a.arena.min+'+'+a.arena.need+'='+a.arena.floor+'；今天打完后回到 '+a.arena.min+'，临近 8:00 自动抬回 '+a.arena.floor+'（按 1 点/小时倒推）';
