@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.4'
+VERSION = '0.1.5'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -70,14 +70,40 @@ def _cr_floor():
         return 200
 
 
+def _budget_for(a):
+    """某个账号今日可花额度（/api/state 用）"""
+    day = time.strftime('%Y-%m-%d')
+    t = a.get('totals') or {}
+    d = a.get('drops') or {}
+    spent = t.get('day_spent', 0) if t.get('day_spent_date') == day else 0
+    cr = (a.get('state', {}).get('stats') or {}).get('credits') or 0
+    mode = (CFG.get('spend_mode') or 'daily')
+    daily = (d.get('credits', 0) or 0) - spent
+    total = cr - int(CFG.get('cr_floor', 200) or 0)
+    if mode == 'total':
+        return max(0, total)
+    if mode == 'both':
+        return max(0, min(daily, total))
+    return max(0, daily)
+
+
 def _spend_budget():
-    """今天还能花多少 CR = min(今天赚的 - 今天已花, 总余额 - cr_floor)。
-    每天先花当天赚的（保证日净增长 >= 0），cr_floor 是总余额的最后防线"""
+    """今天还能花多少 CR，口径由 config.spend_mode 决定：
+    - daily：按当天余额（今天赚的 - 今天已花，保证日净增 >= 0）
+    - total：按总余额（余额 - cr_floor）
+    - both：两者取小（更严）"""
     day = time.strftime('%Y-%m-%d')
     spent_today = _totals.get('day_spent', 0) if _totals.get('day_spent_date') == day else 0
     earned_today = _drops.get('credits', 0) or 0
     cr = (_state.get('stats') or {}).get('credits') or 0
-    return max(0, min(earned_today - spent_today, cr - _cr_floor()))
+    mode = (CFG.get('spend_mode') or 'daily')
+    daily = earned_today - spent_today
+    total = cr - _cr_floor()
+    if mode == 'total':
+        return max(0, total)
+    if mode == 'both':
+        return max(0, min(daily, total))
+    return max(0, daily)
 
 
 def _minutes_to_dawn():
@@ -1000,20 +1026,20 @@ def _type_zh(tp):
             z = '重甲'
         else:
             z = '护甲'
-    return ('%s（%s）' % (z, tp)) if z else (tp or '')
+    return z or ''
 
 
 def _qname_zh(it):
     q = it.get('quality') or 0
-    en = QUALITY_NAME.get(q, '?')
-    return ('%s（%s）' % (QUALITY_ZH[q], en)) if q in QUALITY_ZH else en
+    return QUALITY_ZH.get(q, '')
 
 
 def _gear_row(slot, it, cond):
-    """一件装备一行（建议由 _gear_rows_for_slot 填）"""
+    """一件装备一行（建议由 _gear_rows_for_slot 填）；type/qname 英文原值，type_zh/qname_zh 中文"""
     tp = it.get('type') or ''
+    q = it.get('quality') or 0
     return {'slot': slot, 'id': it.get('id'), 'name': (it.get('text') or '').strip()[:80], 'type': tp,
-            'type_zh': _type_zh(tp), 'q': it.get('quality') or 0, 'qname': _qname_zh(it),
+            'type_zh': _type_zh(tp), 'q': q, 'qname': QUALITY_NAME.get(q, '?'), 'qname_zh': _qname_zh(it),
             'cond': cond, 'advice': '', 'sell_filter': _sell_filter_for(tp)}
 
 
@@ -1044,7 +1070,7 @@ def _gear_rows_for_slot(slot, items, cur=None, cond=None):
         elif _sc(it) == _sc(curit):
             r['advice'] = '备件（与身上同级，留着）'
         else:
-            r['advice'] = '可清理（同槽有更好的：%s）' % ((curit.get('text') or '')[:28])
+            r['advice'] = '可清理（同槽有更好的）'
         spare_rows.append(r)
     return eq_rows, spare_rows
 
@@ -2042,8 +2068,9 @@ td.qty{text-align:right}
         <label>HV 请求代理（proxy）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>e-hentai 代理（eh_proxy：Dawn 奖励 / GP 行情用）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>体力阈值（min_stamina）</label><input id="cfg-min" type="number" min="0" max="99">
-        <label>CR 总余额保留线（cr_floor：余额扣掉要花的钱后低于它就不买）</label><input id="cfg-crfloor" type="number" min="0" step="50">
-        <div class="hint" style="margin:-4px 0 8px">花钱规则（两个条件取小）：每次最多花 min(今日赚的 CR − 今日已花, 总余额 − cr_floor)；今日可花额度见首页「今日」。日额度不用配，自动按当天收入算。</div>
+        <label>花钱控制方式（spend_mode）</label><select id="cfg-spendmode"><option value="daily">按当天余额控制（daily：今天赚的 − 今天已花）</option><option value="total">按总余额控制（total：余额 − cr_floor）</option><option value="both">两者都看，取更严（both）</option></select>
+        <label>总余额保留线（cr_floor：只在 spend_mode=total/both 时生效）</label><input id="cfg-crfloor" type="number" min="0" step="50">
+        <div class="hint" style="margin:-4px 0 8px">今日可花额度显示在首页「今日」那行。</div>
         <label>连续模式（auto_loop：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle.enabled）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -2125,7 +2152,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -2149,7 +2176,7 @@ function accRow(a){
 $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cookie_set:false}));};
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
- const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),
+ const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),spend_mode:$('cfg-spendmode').value,
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -2169,7 +2196,8 @@ async function loadGear(force){
   if(!eq.length && !sp.length && !force){return loadGear(true);}
   $('g-count').textContent=eq.length; $('g2-count').textContent=sp.length;
   $('g-upd').textContent=d.ts?('更新于 '+new Date(d.ts*1000).toLocaleTimeString()):'';
-  const row=r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${esc(r.type_zh||r.type||'')}</td><td>${esc(r.qname||'')}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
+  const bi=(zh,en)=>zh?`<div>${esc(zh)}</div><div style="color:var(--muted);font-size:11px;line-height:1.25">${esc(en||'')}</div>`:esc(en||'');
+  const row=r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${bi(r.type_zh,r.type)}</td><td>${bi(r.qname_zh,r.qname)}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
   $('g-body').innerHTML=eq.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
   $('g2-body').innerHTML=sp.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">无</td></tr>';
  }catch(e){$('g-body').innerHTML='<tr><td colspan="8">加载失败</td></tr>';}
@@ -2308,9 +2336,7 @@ class H(BaseHTTPRequestHandler):
                               'today': {'credits': d.get('credits', 0), 'exp': d.get('exp', 0),
                                         'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values()),
                                         'spent': (t.get('day_spent', 0) if t.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0),
-                                        'budget': max(0, min(
-                                            (d.get('credits', 0) or 0) - (t.get('day_spent', 0) if t.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0),
-                                            (a['state']['stats'].get('credits') or 0) - int(CFG.get('cr_floor', 200) or 0)))},
+                                        'budget': _budget_for(a)},
                               'total': {'credits': t.get('credits', 0), 'exp': t.get('exp', 0),
                                         'wins': t.get('wins', 0), 'losses': t.get('losses', 0),
                                         'cycles': t.get('cycles', 0), 'since': t.get('since', ''),
@@ -2328,9 +2354,11 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'spend_mode', 'character'):
                 out[k] = c.get(k)
             out['cr_floor'] = int(c.get('cr_floor', 200) or 0)
+            if out.get('spend_mode') not in ('daily', 'total', 'both'):
+                out['spend_mode'] = 'daily'
             out['accounts'] = [{'id': a['id'], 'name': a['name'],
                                 'cookie_set': bool(a['cookie']),
                                 'cookie_tail': (a['cookie'][-10:] if a['cookie'] else ''),
@@ -2473,6 +2501,8 @@ class H(BaseHTTPRequestHandler):
                         new['cr_floor'] = max(0, int(data['cr_floor']))
                     except Exception:
                         pass
+                if data.get('spend_mode') in ('daily', 'total', 'both'):
+                    new['spend_mode'] = data['spend_mode']
                 accs_in = data.get('accounts')
                 if isinstance(accs_in, list):
                     old = {a['id']: a for a in _acct_list()}
