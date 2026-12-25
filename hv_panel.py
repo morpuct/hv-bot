@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.1'
+VERSION = '0.1.2'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -962,8 +962,41 @@ def _slot_items(html):
     return items, cur, cond
 
 
+QUALITY_NAME = {v: k for k, v in QUALITY.items()}
+
+
+def _gear_row(slot, it, cond):
+    """一件已装备的物品 + 留/清的判定"""
+    q = it.get('quality') or 0
+    tp = it.get('type') or ''
+    pref = _slot_pref(slot, tp)
+    if q >= 4 or (q >= 3 and pref >= 3):
+        adv = '保留'
+    elif pref < 3 or q <= 2:
+        adv = '可清理（拆解换 scrap / 卖掉）'
+    else:
+        adv = '观察'
+    return {'slot': slot, 'name': (it.get('text') or '').strip()[:80], 'type': tp,
+            'q': q, 'qname': QUALITY_NAME.get(q, '?'), 'cond': cond, 'advice': adv}
+
+
+def gear_snapshot(bot):
+    """读当前身上装备（每槽位一页）→ [{slot,name,type,qname,cond,advice}]"""
+    eqhtml = bot.req('/?s=Character&ss=eq')
+    slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
+    out = []
+    for slot in slots:
+        html = bot.req('/?s=Character&ss=eq&equip_slot=%d' % slot)
+        items, cur, cond = _slot_items(html)
+        curit = next((it for it in items if it['id'] == cur), None)
+        if curit:
+            out.append(_gear_row(slot, curit, cond))
+    return out
+
+
 def auto_equip():
     """每个槽位挑最优：品质优先，其次按重甲 / 单手武器 / 盾牌偏好；当前装备破到 20% 以下就换另一件"""
+    snap = []
     try:
         eqhtml = _bot.req('/?s=Character&ss=eq')
         slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
@@ -974,6 +1007,9 @@ def auto_equip():
             if not tok:
                 continue
             items, cur, cond = _slot_items(html)
+            curit = next((it for it in items if it['id'] == cur), None)
+            if curit:
+                snap.append(_gear_row(slot, curit, cond))
             if not items:
                 continue
             def _score(it):
@@ -993,6 +1029,8 @@ def auto_equip():
             _bot.req('/?s=Character&ss=eq', method='POST', form=form)
     except Exception as e:
         log('换装失败: %s' % e)
+    if snap:
+        _state['gear'] = {'ts': int(time.time()), 'items': snap}
 
 
 def _eh_get(url, timeout=30):
@@ -1843,6 +1881,7 @@ td.qty{text-align:right}
   <div class="tabs">
     <button data-t="drops" class="on">掉落统计</button>
     <button data-t="log">战斗日志</button>
+    <button data-t="gear">装备</button>
     <button data-t="cfg">设置</button>
   </div>
 
@@ -1856,6 +1895,15 @@ td.qty{text-align:right}
   </section>
 
   <section class="pane" id="p-log"><div class="card"><div id="log"></div></div></section>
+
+  <section class="pane" id="p-gear">
+    <div class="card">
+      <div class="sumrow"><span>当前装备 <b id="g-count">0</b> 件</span><span id="g-upd" style="color:var(--muted)"></span></div>
+      <table><thead><tr><th style="width:52px">槽位</th><th>装备</th><th style="width:120px">类型</th><th style="width:86px">品质</th><th style="width:64px">耐久</th><th style="width:170px">建议</th></tr></thead>
+      <tbody id="g-body"></tbody></table>
+      <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">保留：品质 ≥ Superior，或符合流派（单手武器/盾/重甲）且 ≥ Average；Crude/Fair 或不符合流派 → 可拆解换 scrap</span></div>
+    </div>
+  </section>
 
   <section class="pane" id="p-cfg">
     <div class="card">
@@ -1985,10 +2033,23 @@ async function saveCfg(){
  $('cfg-msg').textContent=d.ok?'已保存（立即生效）':('保存失败：'+(d.error||''));
  if(d.ok){await loadCfg();refresh();}
 }
+async function loadGear(force){
+ const a=cur(); if(!a) return;
+ try{
+  const d=await jget('/api/gear?acct='+encodeURIComponent(a.id)+'&refresh='+(force?1:0));
+  let it=d.items||[];
+  if(!it.length && !force){return loadGear(true);}
+  $('g-count').textContent=it.length;
+  $('g-upd').textContent=d.ts?('更新于 '+new Date(d.ts*1000).toLocaleTimeString()):'';
+  $('g-body').innerHTML=it.map(r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${esc(r.type||'')}</td><td>${esc(r.qname||'')}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
+ }catch(e){$('g-body').innerHTML='<tr><td colspan="6">加载失败</td></tr>';}
+}
+$('btnGear').onclick=()=>loadGear(true);
 document.querySelectorAll('.tabs button').forEach(t=>t.onclick=()=>{
   document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));t.classList.add('on');
   document.querySelectorAll('.pane').forEach(p=>p.classList.toggle('on',p.id==='p-'+t.dataset.t));
   if(t.dataset.t==='cfg')loadCfg();
+  if(t.dataset.t==='gear')loadGear(false);
 });
 $('btnStart').onclick=()=>{const a=cur();if(a)jpost('/api/start',{acct:a.id,world:'main'}).then(refresh);};
 $('btnStop').onclick=()=>{const a=cur();if(a)jpost('/api/stop',{acct:a.id,world:'main'}).then(refresh);};
@@ -2112,6 +2173,7 @@ class H(BaseHTTPRequestHandler):
                 accts.append({'id': a['id'], 'name': a['name'], 'worlds': a['state']['worlds'],
                               'stats': a['state']['stats'], 'updated': a['state']['updated'],
                               'cycle': a['cycle'],
+                              'gear': a['state'].get('gear') or {},
                               'arena': _arena_of(a['state']['stats'].get('level')),
                               'today': {'credits': d.get('credits', 0), 'exp': d.get('exp', 0),
                                         'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values())},
@@ -2154,6 +2216,21 @@ class H(BaseHTTPRequestHandler):
             au = c.get('auth') or {}
             out['auth'] = {'username': au.get('username', ''), 'password_set': bool(au.get('password'))}
             self._json(out)
+        elif u.path == '/api/gear':
+            a = self._acct_or_first(qs)
+            if not a:
+                self._json({'items': []})
+                return
+            g = a['state'].get('gear') or {}
+            if qs.get('refresh'):
+                try:
+                    items = gear_snapshot(a['bot'])
+                    g = {'ts': int(time.time()), 'items': items}
+                    a['state']['gear'] = g
+                except Exception as e:
+                    self._json({'error': str(e)[:120], 'items': []})
+                    return
+            self._json(g)
         elif u.path == '/api/gp':
             a = self._acct_or_first(qs)
             r = fetch_gp_rate(force=bool(qs.get('refresh')))
