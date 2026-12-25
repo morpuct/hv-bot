@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.3'
+VERSION = '0.1.4'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -981,22 +981,72 @@ def _slot_items(html):
 
 
 QUALITY_NAME = {v: k for k, v in QUALITY.items()}
+QUALITY_ZH = {1: '劣质', 2: '尚可', 3: '普通', 4: '优良', 5: '精良', 6: '华丽', 7: '传说', 8: '无双'}
+TYPE_ZH = {'plate armor': '板甲', 'chain armor': '锁甲', 'leather armor': '皮甲', 'cloth armor': '布甲',
+           'shortsword': '短剑', 'dagger': '匕首', 'axe': '斧', 'club': '棍棒', 'rapier': '细剑',
+           'wakizashi': '胁差', 'staff': '法杖', 'shield': '盾牌', 'buckler': '小圆盾',
+           'kite shield': '鸢盾', 'tower shield': '塔盾', 'force shield': '力场盾'}
+
+
+def _type_zh(tp):
+    t = (tp or '').lower()
+    z = TYPE_ZH.get(t)
+    if not z and 'armor' in t:
+        if any(k in t for k in CLOTH_ARMOR):
+            z = '布甲'
+        elif any(k in t for k in LIGHT_ARMOR):
+            z = '轻甲'
+        elif any(k in t for k in HEAVY_ARMOR):
+            z = '重甲'
+        else:
+            z = '护甲'
+    return ('%s（%s）' % (z, tp)) if z else (tp or '')
+
+
+def _qname_zh(it):
+    q = it.get('quality') or 0
+    en = QUALITY_NAME.get(q, '?')
+    return ('%s（%s）' % (QUALITY_ZH[q], en)) if q in QUALITY_ZH else en
 
 
 def _gear_row(slot, it, cond):
-    """一件已装备的物品 + 留/清的判定"""
-    q = it.get('quality') or 0
+    """一件装备一行（建议由 _gear_rows_for_slot 填）"""
     tp = it.get('type') or ''
-    pref = _slot_pref(slot, tp)
-    if q >= 4 or (q >= 3 and pref >= 3):
-        adv = '保留'
-    elif pref < 3 or q <= 2:
-        adv = '可清理（拆解换 scrap / 卖掉）'
-    else:
-        adv = '观察'
     return {'slot': slot, 'id': it.get('id'), 'name': (it.get('text') or '').strip()[:80], 'type': tp,
-            'q': q, 'qname': QUALITY_NAME.get(q, '?'), 'cond': cond, 'advice': adv,
-            'sell_filter': _sell_filter_for(tp)}
+            'type_zh': _type_zh(tp), 'q': it.get('quality') or 0, 'qname': _qname_zh(it),
+            'cond': cond, 'advice': '', 'sell_filter': _sell_filter_for(tp)}
+
+
+def _gear_rows_for_slot(slot, items, cur=None, cond=None):
+    """同槽位内比较：保留好的那件；同槽 ≥2 件才把差的列为可清理（只有一件就别卖）"""
+    eq_rows, spare_rows = [], []
+    if not items:
+        return eq_rows, spare_rows
+
+    def _sc(it):
+        return (_slot_pref(slot, it.get('type') or ''), it.get('quality') or 0)
+
+    scored = sorted(items, key=_sc, reverse=True)
+    best = scored[0]
+    curit = next((it for it in items if it['id'] == cur), None)
+    if curit:
+        r = _gear_row(slot, curit, cond)
+        r['advice'] = '保留（同槽最好的一件）' if curit['id'] == best['id'] else '建议换装（同槽有更好的）'
+        eq_rows.append(r)
+    for it in scored:
+        if curit and it['id'] == cur:
+            continue
+        r = _gear_row(slot, it, None)
+        if not curit:
+            r['advice'] = '建议装备（槽位空着）' if it['id'] == best['id'] else '备件'
+        elif _sc(it) > _sc(curit):
+            r['advice'] = '建议换装（比身上的好）'
+        elif _sc(it) == _sc(curit):
+            r['advice'] = '备件（与身上同级，留着）'
+        else:
+            r['advice'] = '可清理（同槽有更好的：%s）' % ((curit.get('text') or '')[:28])
+        spare_rows.append(r)
+    return eq_rows, spare_rows
 
 
 def _sell_filter_for(tp):
@@ -1040,28 +1090,31 @@ def _enrich_gear(rows, bot):
     except Exception:
         pm, ref = {}, None
     for r in rows:
-        r['price'] = pm.get(str(r.get('id'))) or ref
+        ex = pm.get(str(r.get('id')))
+        r['price'] = ex if ex else ref
+        r['exact'] = bool(ex)
         r['url'] = (BASE + '/?s=Bazaar&ss=am&screen=sell&filter=' + (r.get('sell_filter') or 'new'))
     return rows
 
 
 def gear_snapshot(bot):
-    """读当前身上装备（每槽位一页）→ [{slot,name,type,qname,cond,advice}]"""
+    """读全部装备：已装备 + 未装备（背包）两组，各带建议/售价/卖店链接"""
     eqhtml = bot.req('/?s=Character&ss=eq')
     slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
-    out = []
+    eq, spare = [], []
     for slot in slots:
         html = bot.req('/?s=Character&ss=eq&equip_slot=%d' % slot)
         items, cur, cond = _slot_items(html)
-        curit = next((it for it in items if it['id'] == cur), None)
-        if curit:
-            out.append(_gear_row(slot, curit, cond))
-    return _enrich_gear(out, bot)
+        e, sp = _gear_rows_for_slot(slot, items, cur, cond)
+        eq.extend(e)
+        spare.extend(sp)
+    _enrich_gear(eq + spare, bot)
+    return {'equipped': eq, 'spare': spare}
 
 
 def auto_equip():
     """每个槽位挑最优：品质优先，其次按重甲 / 单手武器 / 盾牌偏好；当前装备破到 20% 以下就换另一件"""
-    snap = []
+    snap_eq, snap_sp = [], []
     try:
         eqhtml = _bot.req('/?s=Character&ss=eq')
         slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
@@ -1072,9 +1125,9 @@ def auto_equip():
             if not tok:
                 continue
             items, cur, cond = _slot_items(html)
-            curit = next((it for it in items if it['id'] == cur), None)
-            if curit:
-                snap.append(_gear_row(slot, curit, cond))
+            _e, _sp = _gear_rows_for_slot(slot, items, cur, cond)
+            snap_eq.extend(_e)
+            snap_sp.extend(_sp)
             if not items:
                 continue
             def _score(it):
@@ -1094,12 +1147,12 @@ def auto_equip():
             _bot.req('/?s=Character&ss=eq', method='POST', form=form)
     except Exception as e:
         log('换装失败: %s' % e)
-    if snap:
+    if snap_eq or snap_sp:
         try:
-            _enrich_gear(snap, _bot)
+            _enrich_gear(snap_eq + snap_sp, _bot)
         except Exception:
             pass
-        _state['gear'] = {'ts': int(time.time()), 'items': snap}
+        _state['gear'] = {'ts': int(time.time()), 'equipped': snap_eq, 'spare': snap_sp}
 
 
 def _eh_get(url, timeout=30):
@@ -1967,10 +2020,15 @@ td.qty{text-align:right}
 
   <section class="pane" id="p-gear">
     <div class="card">
-      <div class="sumrow"><span>当前装备 <b id="g-count">0</b> 件</span><span id="g-upd" style="color:var(--muted)"></span></div>
-      <table><thead><tr><th style="width:46px">槽位</th><th>装备</th><th style="width:104px">类型</th><th style="width:74px">品质</th><th style="width:56px">耐久</th><th style="width:150px">建议</th><th style="width:84px">预计售价</th><th style="width:64px">出售</th></tr></thead>
+      <div class="sumrow"><span>已装备 <b id="g-count">0</b> 件</span><span id="g-upd" style="color:var(--muted)"></span></div>
+      <table><thead><tr><th style="width:44px">槽位</th><th>装备</th><th style="width:120px">类型</th><th style="width:112px">品质</th><th style="width:52px">耐久</th><th style="width:160px">建议</th><th style="width:76px">预计售价</th><th style="width:52px">出售</th></tr></thead>
       <tbody id="g-body"></tbody></table>
-      <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">保留：品质 ≥ Superior，或符合流派（单手武器/盾/重甲）且 ≥ Average；Crude/Fair 或不符合流派 → 可拆解换 scrap</span></div>
+    </div>
+    <div class="card" style="margin-top:12px">
+      <div class="sumrow"><span>未装备（背包里） <b id="g2-count">0</b> 件</span></div>
+      <table><thead><tr><th style="width:44px">槽位</th><th>装备</th><th style="width:120px">类型</th><th style="width:112px">品质</th><th style="width:52px">耐久</th><th style="width:160px">建议</th><th style="width:76px">预计售价</th><th style="width:52px">出售</th></tr></thead>
+      <tbody id="g2-body"></tbody></table>
+      <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">规则：同槽位 ≥2 件才「留好卖差」；只有 1 件就不卖。售价：背包里的取卖店实价（无≈），身上的不在卖店列表 → 用同批参考价（≈）</span></div>
     </div>
   </section>
 
@@ -1981,21 +2039,22 @@ td.qty{text-align:right}
       <button class="btn ghost" id="btnAccAdd">＋ 添加账号</button>
       <h3 style="margin-top:18px">全局设置</h3>
       <div class="cfg">
-        <label>proxy（HV 请求代理）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
-        <label>eh_proxy（e-hentai.org 代理：Dawn / GP 行情）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
-        <label>min_stamina（体力阈值）</label><input id="cfg-min" type="number" min="0" max="99">
-        <label>cr_floor（CR 保留线：余额低于它就不买材料/药）</label><input id="cfg-crfloor" type="number" min="0" step="50">
-        <label>auto_loop（连续模式：有收益就继续，体力不足等回复）</label>
+        <label>HV 请求代理（proxy）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
+        <label>e-hentai 代理（eh_proxy：Dawn 奖励 / GP 行情用）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
+        <label>体力阈值（min_stamina）</label><input id="cfg-min" type="number" min="0" max="99">
+        <label>CR 总余额保留线（cr_floor：余额扣掉要花的钱后低于它就不买）</label><input id="cfg-crfloor" type="number" min="0" step="50">
+        <div class="hint" style="margin:-4px 0 8px">花钱规则（两个条件取小）：每次最多花 min(今日赚的 CR − 今日已花, 总余额 − cr_floor)；今日可花额度见首页「今日」。日额度不用配，自动按当天收入算。</div>
+        <label>连续模式（auto_loop：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
-        <label>小马验证（riddle）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
-        <label>riddle base_url</label><input id="cfg-rbase">
-        <label>riddle model</label><input id="cfg-rmodel">
-        <label>riddle api_key（留空不改）</label><input id="cfg-rkey" type="password">
-        <label>消息推送</label><select id="cfg-notify"><option value="1">开</option><option value="0">关</option></select>
-        <label>notify webhook_url（留空不改）</label><input id="cfg-nurl">
-        <label>notify 标题</label><input id="cfg-ntitle">
-        <label>面板登录账号</label><input id="cfg-user">
-        <label>面板登录密码（留空不改）</label><input id="cfg-pass" type="password">
+        <label>小马验证（riddle.enabled）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
+        <label>小马验证接口地址（riddle.base_url）</label><input id="cfg-rbase">
+        <label>小马验证模型（riddle.model）</label><input id="cfg-rmodel">
+        <label>小马验证密钥（riddle.api_key，留空不改）</label><input id="cfg-rkey" type="password">
+        <label>消息推送（notify.enabled）</label><select id="cfg-notify"><option value="1">开</option><option value="0">关</option></select>
+        <label>推送 Webhook 地址（notify.webhook_url，留空不改）</label><input id="cfg-nurl">
+        <label>推送标题（notify.title）</label><input id="cfg-ntitle">
+        <label>面板登录账号（auth.username）</label><input id="cfg-user">
+        <label>面板登录密码（auth.password，留空不改）</label><input id="cfg-pass" type="password">
         <div class="foot"><button class="btn primary" id="btnSave">保存设置</button><span id="cfg-msg"></span></div>
       </div>
     </div>
@@ -2038,7 +2097,7 @@ async function refresh(){
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);
   $('log').textContent=(d.logs||[]).join('\n');
   $('r-cyc').textContent=a.cycle?`胜负 ${a.cycle.wins}/${a.cycle.losses} · CR +${fmt(a.cycle.cr)} · EXP +${fmt(a.cycle.exp)} ｜ 掉落 ${a.cycle.drops||0}`:'-';
-  $('r-day').textContent=a.today?`CR +${fmt(a.today.credits)} · EXP +${fmt(a.today.exp)} · 掉落 ${fmt(a.today.items)}`:'-';
+  $('r-day').textContent=a.today?`CR +${fmt(a.today.credits)} · EXP +${fmt(a.today.exp)} · 掉落 ${fmt(a.today.items)}`+(a.today.budget!=null?` · 今日可花 ${fmt(a.today.budget)}`:'') : '-';
   $('r-tot').textContent=a.total?`CR +${fmt(a.total.credits)} · 胜负 ${a.total.wins}/${a.total.losses} · 轮 ${a.total.cycles}（自 ${a.total.since||'-'}）`:'-';
   $('r-net').textContent=(a.total&&a.total.start_credits!=null)?`${a.total.net>=0?'+':''}${fmt(a.total.net)}（起始 ${fmt(a.total.start_credits)} · 花费 ${fmt(a.total.spent||0)} · 统计外收入 ${fmt(a.total.other_credits||0)}）`:'-';
  }catch(e){}
@@ -2050,8 +2109,8 @@ async function loadDrops(){
   $('d-ik').textContent=Object.keys(d.items_isekai||{}).length;
   $('d-ic').textContent=Object.values(d.items_isekai||{}).reduce((s,v)=>s+v.count,0);
   let rows=items.map(([n,v],i)=>`<tr><td>${i+1}</td><td>${esc(n)}</td><td>${esc(v.type||'材料')}</td><td class="qty">${v.count}</td></tr>`).join('');
-  rows+=`<tr><td>${items.length+1}</td><td>Credits</td><td>CR</td><td class="qty">${fmt(d.credits)}</td></tr>`;
-  rows+=`<tr><td>${items.length+2}</td><td>经验</td><td>EXP</td><td class="qty">${fmt(d.exp)}</td></tr>`;
+  rows+=`<tr><td>${items.length+1}</td><td>游戏币（Credits）</td><td>CR</td><td class="qty">${fmt(d.credits)}</td></tr>`;
+  rows+=`<tr><td>${items.length+2}</td><td>经验（EXP）</td><td>EXP</td><td class="qty">${fmt(d.exp)}</td></tr>`;
   $('d-body').innerHTML=rows||'<tr><td colspan="4" style="color:var(--muted)">暂无</td></tr>';
  }catch(e){}
 }
@@ -2106,11 +2165,13 @@ async function loadGear(force){
  const a=cur(); if(!a) return;
  try{
   const d=await jget('/api/gear?acct='+encodeURIComponent(a.id)+'&refresh='+(force?1:0));
-  let it=d.items||[];
-  if(!it.length && !force){return loadGear(true);}
-  $('g-count').textContent=it.length;
+  const eq=d.equipped||[], sp=d.spare||[];
+  if(!eq.length && !sp.length && !force){return loadGear(true);}
+  $('g-count').textContent=eq.length; $('g2-count').textContent=sp.length;
   $('g-upd').textContent=d.ts?('更新于 '+new Date(d.ts*1000).toLocaleTimeString()):'';
-  $('g-body').innerHTML=it.map(r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${esc(r.type||'')}</td><td>${esc(r.qname||'')}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?('≈'+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`).join('')||'<tr><td colspan="8" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
+  const row=r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${esc(r.type_zh||r.type||'')}</td><td>${esc(r.qname||'')}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
+  $('g-body').innerHTML=eq.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
+  $('g2-body').innerHTML=sp.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">无</td></tr>';
  }catch(e){$('g-body').innerHTML='<tr><td colspan="8">加载失败</td></tr>';}
 }
 $('btnGear').onclick=()=>loadGear(true);
@@ -2246,7 +2307,10 @@ class H(BaseHTTPRequestHandler):
                               'arena': _arena_of(a['state']['stats'].get('level')),
                               'today': {'credits': d.get('credits', 0), 'exp': d.get('exp', 0),
                                         'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values()),
-                                        'spent': (t.get('day_spent', 0) if t.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0)},
+                                        'spent': (t.get('day_spent', 0) if t.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0),
+                                        'budget': max(0, min(
+                                            (d.get('credits', 0) or 0) - (t.get('day_spent', 0) if t.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0),
+                                            (a['state']['stats'].get('credits') or 0) - int(CFG.get('cr_floor', 200) or 0)))},
                               'total': {'credits': t.get('credits', 0), 'exp': t.get('exp', 0),
                                         'wins': t.get('wins', 0), 'losses': t.get('losses', 0),
                                         'cycles': t.get('cycles', 0), 'since': t.get('since', ''),
@@ -2294,11 +2358,12 @@ class H(BaseHTTPRequestHandler):
             g = a['state'].get('gear') or {}
             if qs.get('refresh'):
                 try:
-                    items = gear_snapshot(a['bot'])
-                    g = {'ts': int(time.time()), 'items': items}
+                    snap = gear_snapshot(a['bot'])
+                    g = {'ts': int(time.time()), 'equipped': snap.get('equipped', []),
+                         'spare': snap.get('spare', [])}
                     a['state']['gear'] = g
                 except Exception as e:
-                    self._json({'error': str(e)[:120], 'items': []})
+                    self._json({'error': str(e)[:120], 'equipped': [], 'spare': []})
                     return
             self._json(g)
         elif u.path == '/api/gp':
