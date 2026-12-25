@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.1'
+VERSION = '0.2.2'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -963,6 +963,7 @@ def maybe_raise_difficulty():
             return
         nxt = min(a for a in avail if a > cur)
         set_difficulty(nxt)
+        _totals['arena_diff'] = nxt
         _cycle['diff'] = '%s→%s' % (DIFF_NAMES.get(cur, cur), DIFF_NAMES.get(nxt, nxt))
     except Exception as e:
         log('升难度失败: %s' % e)
@@ -983,12 +984,93 @@ def maybe_lower_difficulty():
                 _low_warn['level'] = cur
             return False
         set_difficulty(max(lower))
+        _totals['arena_diff'] = max(lower)
         _cycle['diff'] = '%s→%s' % (DIFF_NAMES.get(cur, cur), DIFF_NAMES.get(max(lower), max(lower)))
         _low_warn['level'] = None
         return True
     except Exception as e:
         log('降难度失败: %s' % e)
         return False
+
+
+DIFF_MULT = {'normal': 1, 'hard': 2, 'nightmare': 3, 'hell': 5, 'nintendo': 10, 'iwbth': 15, 'pfudor': 20}
+
+
+def _diff_num_of_name(nm):
+    nm = (nm or '').lower()
+    for k, v in DIFF_NAMES.items():
+        if v == nm:
+            return k
+    return None
+
+
+def _grind_avg(diff_num):
+    st = (_totals.get('gf_stats') or {}).get(DIFF_NAMES.get(diff_num, '')) or {}
+    n = st.get('n') or 0
+    return (st.get('sum') or 0) / n if n else None
+
+
+def _record_grind_diff(rounds):
+    """记一场压榨界的 (难度, 死亡回合)，用于 回合×EXP倍率 评分"""
+    nm = (_state['stats'].get('difficulty') or '').lower()
+    if nm not in DIFF_MULT or not rounds:
+        return
+    gs = _totals.get('gf_stats')
+    if not isinstance(gs, dict):
+        gs = {}
+        _totals['gf_stats'] = gs
+    s = gs.get(nm) or {'n': 0, 'sum': 0}
+    s['n'] = (s.get('n') or 0) + 1
+    s['sum'] = (s.get('sum') or 0) + int(rounds)
+    gs[nm] = s
+
+
+def _ensure_arena_difficulty():
+    """竞技场开打前切回「竞技场档」（能打赢的那档，由竞技场胜负维护）"""
+    try:
+        ad = _totals.get('arena_diff')
+        cur = get_difficulty()
+        if ad and cur and cur != ad:
+            set_difficulty(ad)
+    except Exception as e:
+        log('切竞技场难度失败: %s' % str(e)[:80])
+
+
+def _ensure_grind_difficulty():
+    """压榨界开打前切到「压榨界最优档」：评分 = 平均死亡回合 × EXP倍率；没测过的档先各试一次"""
+    try:
+        html = _bot.req('/?s=Character&ss=se')
+        avail = _avail_difficulties(html)
+        cur = get_difficulty()
+        if not avail:
+            return
+        gs = _totals.get('gf_stats') or {}
+        scored = []
+        untested = []
+        for num in avail:
+            nm = DIFF_NAMES.get(num, '')
+            st = gs.get(nm) or {}
+            if st.get('n'):
+                scored.append((num, (st.get('sum') or 0) / st['n'] * DIFF_MULT.get(nm, 1)))
+            else:
+                untested.append(num)
+        target = None
+        if scored:
+            best_num, best_sc = max(scored, key=lambda x: x[1])
+            higher = [u for u in untested if DIFF_MULT.get(DIFF_NAMES.get(u, ''), 1) > DIFF_MULT.get(DIFF_NAMES.get(best_num, ''), 1)]
+            if higher:
+                target = min(higher)
+                log('压榨界难度探索：试 %s（当前最优 %s 评分 %.0f = %.0f回合×%d）' % (
+                    DIFF_NAMES.get(target), DIFF_NAMES.get(best_num), best_sc,
+                    best_sc / max(1, DIFF_MULT.get(DIFF_NAMES.get(best_num, ''), 1)), DIFF_MULT.get(DIFF_NAMES.get(best_num, ''), 1)))
+            else:
+                target = best_num
+        elif untested:
+            target = min(untested)
+        if target and cur and target != cur:
+            set_difficulty(target)
+    except Exception as e:
+        log('切压榨界难度失败: %s' % str(e)[:80])
 
 
 ARMOR_SLOTS = {11: 'body', 12: 'legs', 13: 'helmet', 14: 'hands', 15: 'feet'}
@@ -1593,6 +1675,7 @@ def run_arena(world='main'):
             log('竞技场：当前没有可打的挑战')
         return
     log('竞技场可打: %s' % ids)
+    _ensure_arena_difficulty()
     _aw = _al = 0
     for aid in ids:
         if _stop.get(world):
@@ -1633,6 +1716,7 @@ def run_arena(world='main'):
 
 def run_grindfest(world='main'):
     w = _state['worlds'][world]
+    _ensure_grind_difficulty()
     for _ in range(30):
         if _stop.get(world):
             break
@@ -1657,11 +1741,15 @@ def run_grindfest(world='main'):
             w['grind_defeat'] = True
             _cycle['losses'] += 1
             rndn = w.get('round') or 0
-            log('压榨界失败（Grindfest 共 1000 回合、必以倒下/撤退收尾，正常；死亡回合 %d），修装备/换装后继续，不动难度' % rndn)
-            if 0 < rndn < 100:
+            _record_grind_diff(rndn)
+            _curd = _diff_num_of_name((_state['stats'].get('difficulty') or ''))
+            _avg = _grind_avg(_curd) if _curd else None
+            log('压榨界失败（Grindfest 1000 回合、必以倒下收尾，正常；死亡回合 %d，难度 %s 平均 %.0f）' % (
+                rndn, (_state['stats'].get('difficulty') or '?'), _avg or 0))
+            if rndn and _avg and rndn < _avg * 0.6:
                 w['short_deaths'] = (w.get('short_deaths') or 0) + 1
                 if w['short_deaths'] >= 2:
-                    log('压榨界连续 %d 场 100 回合内阵亡：装备偏弱，逐件检查换装/修装' % w['short_deaths'])
+                    log('压榨界连续 %d 场明显短于平时：装备偏弱，逐件检查换装/修装' % w['short_deaths'])
                     do_repair()
                     auto_equip()
                     w['short_deaths'] = 0
@@ -2179,6 +2267,7 @@ async function refresh(){
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
   if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界下限：今天未打竞技场时 = '+a.arena.min+'+'+a.arena.need+'='+a.arena.floor+'；今天打完后回到 '+a.arena.min+'，临近 8:00 自动抬回 '+a.arena.floor+'（按 1 点/小时倒推）';
+  if(a.gf&&a.gf.stats&&$('arena-hint')){const M={normal:1,hard:2,nightmare:3,hell:5,nintendo:10,iwbth:15,pfudor:20};const parts=Object.keys(a.gf.stats).map(k=>{const x=a.gf.stats[k];const avg=x.n?x.sum/x.n:0;return k+' 均'+Math.round(avg)+'回合×'+(M[k]||1)+'='+Math.round(avg*(M[k]||1));});if(parts.length)$('arena-hint').textContent+=' ｜ 压榨界难度评分：'+parts.join('；');}
   $('btnStart').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);
@@ -2410,6 +2499,7 @@ class H(BaseHTTPRequestHandler):
                               'stats': a['state']['stats'], 'updated': a['state']['updated'],
                               'cycle': a['cycle'],
                               'gear': a['state'].get('gear') or {},
+                              'gf': {'stats': (t.get('gf_stats') or {}), 'arena_diff': t.get('arena_diff')},
                               'arena': _arena_of(a['state']['stats'].get('level')),
                               'today': {'credits': d.get('credits', 0), 'exp': d.get('exp', 0),
                                         'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values()),
