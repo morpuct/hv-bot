@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.0'
+VERSION = '0.1.1'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1235,6 +1235,34 @@ def enter_battle(list_path, html, init_id):
     return _bot.req(list_path, method='POST', form=form)
 
 
+POTION_ITEM_ID = 11195   # Health Potion（回复 100% 基础 HP）
+POTION_HP_LOW = 0.35     # HP 比例低于它自动喝
+_POTION_HINTED = [False]
+
+
+def _potion_skill_in(html, item_id=POTION_ITEM_ID):
+    """从战斗页/pane_item 找 Health Potion 的道具槽号（set_friendly_skill('N') + set_infopane_item(11195)）"""
+    if not html:
+        return None
+    for m in re.finditer(r"set_friendly_skill\('(\d+)'\)[^>]*?onmouseover=\"battle\.set_infopane_item\((\d+)\)\"", html):
+        if int(m.group(2)) == item_id:
+            return int(m.group(1))
+    return None
+
+
+def _hp_pct_from_vitals(vit):
+    """从 pane_vitals 的 HP 条宽度算百分比（标准 496px / 紧凑 414px）"""
+    if not vit:
+        return None
+    m = re.search(r'id="(d?)vbh"[^>]*>\s*<div>\s*<img[^>]*style="[^"]*width\s*:\s*([0-9.]+)px', vit)
+    if not m:
+        return None
+    try:
+        return min(1.0, float(m.group(2)) / (414.0 if m.group(1) == 'd' else 496.0))
+    except Exception:
+        return None
+
+
 def fight(list_path, battle_html, world='main'):
     """AJAX 战斗循环：POST /json 提交攻击，直到结束；返回 (结束页html, 文本日志列表)"""
     w = _state['worlds'][world]
@@ -1249,14 +1277,27 @@ def fight(list_path, battle_html, world='main'):
     turns = 0
     resp = None
     _result['defeat'] = False
+    potion_skill = _potion_skill_in(battle_html)
+    hp_pct = _hp_pct_from_vitals(battle_html)
+    potions_used = 0
+    last_potion_turn = -99
+    if potion_skill is None and not _POTION_HINTED[0]:
+        _POTION_HINTED[0] = True
+        log('战斗道具栏里没找到 Health Potion（需先在 Character → Battle Items 放进去），自动喝药暂不生效')
     while turns < 400:
         if _stop.get(world):
             log('收到停止指令')
             break
         targets = parse_monsters((resp or {}).get('pane_monster', '') or battle_html)
         tgt = targets[0] if targets else 1
-        body = {'type': 'battle', 'method': 'action', 'token': token,
-                'mode': 'attack', 'target': tgt, 'skill': 0}
+        use_potion = bool(potion_skill and hp_pct is not None and hp_pct <= POTION_HP_LOW
+                          and (turns - last_potion_turn) >= 3 and potions_used < 8)
+        if use_potion:
+            body = {'type': 'battle', 'method': 'action', 'token': token,
+                    'mode': 'items', 'target': 0, 'skill': potion_skill}
+        else:
+            body = {'type': 'battle', 'method': 'action', 'token': token,
+                    'mode': 'attack', 'target': tgt, 'skill': 0}
         raw = _bot.req('/json', method='POST', json_body=body)
         if raw.strip() == 'state lock limiter in effect':
             log('触发 limiter，等待 5s')
@@ -1267,12 +1308,21 @@ def fight(list_path, battle_html, world='main'):
         except Exception:
             log('非 JSON 响应: %s' % raw[:120])
             break
+        _hp = _hp_pct_from_vitals(resp.get('pane_vitals') or '')
+        if _hp is not None:
+            hp_pct = _hp
+        if resp.get('pane_item'):
+            potion_skill = _potion_skill_in(resp.get('pane_item'))
         for entry in (resp.get('textlog') or []):
             line = strip_tags(entry.get('t', ''))
             if line:
                 logs.append(line)
         turns += 1
         w['round'] = turns
+        if use_potion:
+            potions_used += 1
+            last_potion_turn = turns
+            log('HP %.0f%% → 喝 Health Potion（本场第 %d 瓶）' % ((hp_pct or 0) * 100, potions_used))
         tl = ' '.join(logs[-30:])
         if 'have been defeated' in tl or 'You were defeated' in tl:
             log('战斗失败')
@@ -1817,6 +1867,7 @@ td.qty{text-align:right}
         <label>proxy（HV 请求代理）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>eh_proxy（e-hentai.org 代理：Dawn / GP 行情）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>min_stamina（体力阈值）</label><input id="cfg-min" type="number" min="0" max="99">
+        <label>cr_floor（CR 保留线：余额低于它就不买材料/药）</label><input id="cfg-crfloor" type="number" min="0" step="50">
         <label>auto_loop（连续模式：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -1898,7 +1949,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -1922,7 +1973,7 @@ function accRow(a){
 $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cookie_set:false}));};
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
- const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),
+ const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -2081,8 +2132,9 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'character'):
                 out[k] = c.get(k)
+            out['cr_floor'] = int(c.get('cr_floor', 200) or 0)
             out['accounts'] = [{'id': a['id'], 'name': a['name'],
                                 'cookie_set': bool(a['cookie']),
                                 'cookie_tail': (a['cookie'][-10:] if a['cookie'] else ''),
@@ -2204,6 +2256,11 @@ class H(BaseHTTPRequestHandler):
                         pass
                 if 'auto_loop' in data:
                     new['auto_loop'] = bool(data['auto_loop'])
+                if 'cr_floor' in data:
+                    try:
+                        new['cr_floor'] = max(0, int(data['cr_floor']))
+                    except Exception:
+                        pass
                 accs_in = data.get('accounts')
                 if isinstance(accs_in, list):
                     old = {a['id']: a for a in _acct_list()}
