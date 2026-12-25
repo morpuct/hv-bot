@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.6'
+VERSION = '0.1.7'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -114,13 +114,20 @@ def _minutes_to_dawn():
 
 
 def _sync_stats(st=None):
-    """把最新状态（体力/CR/经验等）写回 /api/state（页面实时显示）并记一笔余额账"""
+    """把最新状态（体力/CR/经验等）写回 /api/state（页面实时显示）并记一笔余额账；顺带推升级/难度变化事件"""
     if not st:
         return
+    old = dict(_state.get('stats') or {})
     _state['stats'].update({k: v for k, v in st.items() if v is not None})
     _state['updated'] = int(time.time())
     if st.get('credits') is not None:
         _ledger(st)
+    ol, nl = old.get('level'), _state['stats'].get('level')
+    if ol and nl and nl > ol:
+        send_event('🆙 升级：Lv %s → %s ｜ 可用经验 %s' % (ol, nl, _state['stats'].get('exp')))
+    od, nd = old.get('difficulty'), _state['stats'].get('difficulty')
+    if od and nd and od != nd:
+        send_event('🎚 难度变化：%s → %s' % (od, nd))
 
 
 def _wait_dawn(world, poll=30):
@@ -544,12 +551,20 @@ def notify(title, text):
         return False
 
 
-def send_report(world='main', error=None, force=False):
+def send_event(text):
+    """事件推送：升级 / 难度变化 / 竞技场清完（走同一个 webhook）"""
+    cfg = CFG.get('notify') or {}
+    if not cfg.get('enabled'):
+        return
+    notify((cfg.get('title') or 'HentaiVerse') + ' 事件', text)
+
+
+def send_report(world='main', error=None, force=False, reason=None):
     cfg = CFG.get('notify') or {}
     if not cfg.get('enabled'):
         return
     today = time.strftime('%Y-%m-%d')
-    if not force and not error and _totals.get('last_report_day') == today:
+    if not force and not error and not reason and _totals.get('last_report_day') == today:
         log('今日战报已推送过，本轮不再重复推送')
         return
     _roll_drops()
@@ -620,9 +635,11 @@ def send_report(world='main', error=None, force=False):
         extra.append('结束状态 %s' % w.get('status'))
     if extra:
         lines.append('｜ '.join([x for x in extra if x]))
+    if reason:
+        lines.insert(0, '⏹ 停机原因：%s' % reason)
     if error:
         lines.insert(0, '❌ 本轮出错：%s' % error)
-    title = (cfg.get('title') or 'HentaiVerse') + (' 出错' if error else ' 每日战报')
+    title = (cfg.get('title') or 'HentaiVerse') + (' 出错' if error else (' 停机战报' if reason else ' 每日战报'))
     notify(title, chr(10).join(lines))
     _totals['last_level'] = lvl or _totals.get('last_level', 0)
     _totals['last_report_day'] = today
@@ -1557,6 +1574,7 @@ def run_arena(world='main'):
             log('竞技场：当前没有可打的挑战')
         return
     log('竞技场可打: %s' % ids)
+    _aw = _al = 0
     for aid in ids:
         if _stop.get(world):
             break
@@ -1575,11 +1593,14 @@ def run_arena(world='main'):
         if _result['defeat']:
             w['arena_defeat'] = True
             _cycle['losses'] += 1
+            _al += 1
         elif any('Victorious' in l for l in logs):
             w['arena_won'] = True
             _cycle['wins'] += 1
+            _aw += 1
         else:
             _cycle['wins'] += 1
+            _aw += 1
         for ln in logs[-6:]:
             log('  ' + ln[:90])
         w['round'] = 0
@@ -1587,6 +1608,8 @@ def run_arena(world='main'):
             log('竞技场失败，结束本次竞技场')
             break
     w['status'] = '竞技场完成'
+    if _aw + _al:
+        send_event('🏟 竞技场清完：%d 胜 %d 负（今日可打 %d 场）' % (_aw, _al, len(ids)))
 
 
 def run_grindfest(world='main'):
@@ -1751,6 +1774,7 @@ def run_cycle(world='main'):
     _stop[world] = False
     loop_on = bool(CFG.get('auto_loop', True))
     zero = 0
+    reported = False
     try:
         while True:
             _cycle_pass(world)
@@ -1758,10 +1782,14 @@ def run_cycle(world='main'):
             _totals['wins'] += _cycle['wins']
             _totals['losses'] += _cycle['losses']
             save_totals()
-            send_report(world, error=_state.pop('_error', None))
+            err = _state.pop('_error', None)
             if _stop.get(world):
+                send_report(world, error=err, reason='收到停止指令')
+                reported = True
                 break
             if not loop_on:
+                send_report(world, error=err, reason='单轮完成（未开连续模式）')
+                reported = True
                 break
             if w.get('status') == '等 Dawn':
                 log('等 8:00 竞技场刷新（攒体力到 %d）' % _grind_floor())
@@ -1778,6 +1806,8 @@ def run_cycle(world='main'):
                 log('本轮 CR/EXP 无收益（连续 %d/3 轮）' % zero)
                 if zero >= 3:
                     log('连续 3 轮无收益，停止连续运行')
+                    send_report(world, error=err, reason='连续 3 轮无收益，停止')
+                    reported = True
                     break
             else:
                 zero = 0
@@ -1800,8 +1830,14 @@ def run_cycle(world='main'):
     except Exception as e:
         w['status'] = '出错: %s' % str(e)[:60]
         log('异常: %s' % e)
-        send_report(world, error=str(e)[:120])
+        send_report(world, error=str(e)[:120], reason='异常')
+        reported = True
     finally:
+        if not reported:
+            try:
+                send_report(world, reason='运行结束')
+            except Exception:
+                pass
         w['running'] = False
         _state['updated'] = int(time.time())
 
