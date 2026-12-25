@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.2'
+VERSION = '0.1.3'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -63,11 +63,21 @@ DAWN_HOLD_MIN = 120   # 旧固定 hold（0.0.11 起已由动态下限取代，�
 
 
 def _cr_floor():
-    """CR 保留线：余额低于它就不买材料/药，除非买完仍在这条线以上（config.cr_floor，默认 200）"""
+    """CR 保留线（总余额下限）：余额扣掉要花的钱后低于它就不买（config.cr_floor，默认 200）"""
     try:
         return int(CFG.get('cr_floor', 200) or 0)
     except Exception:
         return 200
+
+
+def _spend_budget():
+    """今天还能花多少 CR = min(今天赚的 - 今天已花, 总余额 - cr_floor)。
+    每天先花当天赚的（保证日净增长 >= 0），cr_floor 是总余额的最后防线"""
+    day = time.strftime('%Y-%m-%d')
+    spent_today = _totals.get('day_spent', 0) if _totals.get('day_spent_date') == day else 0
+    earned_today = _drops.get('credits', 0) or 0
+    cr = (_state.get('stats') or {}).get('credits') or 0
+    return max(0, min(earned_today - spent_today, cr - _cr_floor()))
 
 
 def _minutes_to_dawn():
@@ -347,6 +357,11 @@ def _ledger(st=None):
         _drops['credits'] = _drops.get('credits', 0) + other
     elif other < 0:
         _totals['spent'] = _totals.get('spent', 0) + (-other)
+        day = time.strftime('%Y-%m-%d')
+        if _totals.get('day_spent_date') != day:
+            _totals['day_spent_date'] = day
+            _totals['day_spent'] = 0
+        _totals['day_spent'] = _totals.get('day_spent', 0) + (-other)
     _totals['last_balance'] = c
     _totals['bal_gain'] = 0
     save_totals()
@@ -760,7 +775,7 @@ def do_repair():
             return sum(max(0, v - have.get(k, 0)) * 100 for k, v in agg.items())
 
         cr = _state['stats'].get('credits') or 0
-        budget = max(0, cr - _cr_floor())
+        budget = _spend_budget()
         sel = ids
         if _cost_of(sel) > budget:
             keep = []
@@ -768,9 +783,12 @@ def do_repair():
                 if _cost_of(keep + [i]) <= budget:
                     keep.append(i)
             if not keep:
-                log('修理：缺料且余额 %d（保留线 %d）不够，跳过修理' % (cr, _cr_floor()))
+                log('修理：缺料且今日可花额度 %d 不够（今日已赚 %d / 已花 %d；余额 %d，保留线 %d），跳过修理' % (
+                    budget, _drops.get('credits', 0) or 0,
+                    (_totals.get('day_spent', 0) if _totals.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0),
+                    cr, _cr_floor()))
                 return
-            log('修理：余额 %d 有限，只修 %d/%d 件' % (cr, len(keep), len(ids)))
+            log('修理：今日可花 %d 有限，只修 %d/%d 件' % (budget, len(keep), len(ids)))
             sel = keep
         agg = _need_of(sel)
         deficit = {k: agg[k] - have.get(k, 0) for k in agg if agg[k] > have.get(k, 0)}
@@ -976,8 +994,55 @@ def _gear_row(slot, it, cond):
         adv = '可清理（拆解换 scrap / 卖掉）'
     else:
         adv = '观察'
-    return {'slot': slot, 'name': (it.get('text') or '').strip()[:80], 'type': tp,
-            'q': q, 'qname': QUALITY_NAME.get(q, '?'), 'cond': cond, 'advice': adv}
+    return {'slot': slot, 'id': it.get('id'), 'name': (it.get('text') or '').strip()[:80], 'type': tp,
+            'q': q, 'qname': QUALITY_NAME.get(q, '?'), 'cond': cond, 'advice': adv,
+            'sell_filter': _sell_filter_for(tp)}
+
+
+def _sell_filter_for(tp):
+    """Armory→Sell 的筛选标签（按装备类型）"""
+    t = (tp or '').lower()
+    if 'shield' in t or any(k in t for k in SHIELD_TYPES):
+        return 'shield'
+    if any(k in t for k in CLOTH_ARMOR):
+        return 'armor_cloth'
+    if any(k in t for k in LIGHT_ARMOR):
+        return 'armor_light'
+    if any(k in t for k in HEAVY_ARMOR):
+        return 'armor_heavy'
+    if 'staff' in t:
+        return 'weapon_staff'
+    if 'two' in t:
+        return 'weapon_2handed'
+    return 'weapon_1handed'
+
+
+def _sell_prices(bot):
+    """卖店（Armory→Sell）当前列表：返回 ({eqid: 售价C}, 参考价) —— 身上装备不在列表里，用参考价估算"""
+    html = bot.req('/?s=Bazaar&ss=am&screen=sell&filter=new')
+    m = re.search(r'eqitems=(\{.*?\});', html, re.S)
+    d = {}
+    if m:
+        try:
+            d = json.loads(m.group(1))
+        except Exception:
+            d = {}
+    pm = {k: int((v or {}).get('c') or 0) for k, v in d.items()}
+    vals = sorted(v for v in pm.values() if v > 20)
+    ref = vals[len(vals) // 2] if vals else None
+    return pm, ref
+
+
+def _enrich_gear(rows, bot):
+    """给装备行补 预计售价 + 卖店链接（点击直达 Armory→Sell 对应分类）"""
+    try:
+        pm, ref = _sell_prices(bot)
+    except Exception:
+        pm, ref = {}, None
+    for r in rows:
+        r['price'] = pm.get(str(r.get('id'))) or ref
+        r['url'] = (BASE + '/?s=Bazaar&ss=am&screen=sell&filter=' + (r.get('sell_filter') or 'new'))
+    return rows
 
 
 def gear_snapshot(bot):
@@ -991,7 +1056,7 @@ def gear_snapshot(bot):
         curit = next((it for it in items if it['id'] == cur), None)
         if curit:
             out.append(_gear_row(slot, curit, cond))
-    return out
+    return _enrich_gear(out, bot)
 
 
 def auto_equip():
@@ -1030,6 +1095,10 @@ def auto_equip():
     except Exception as e:
         log('换装失败: %s' % e)
     if snap:
+        try:
+            _enrich_gear(snap, _bot)
+        except Exception:
+            pass
         _state['gear'] = {'ts': int(time.time()), 'items': snap}
 
 
@@ -1105,7 +1174,7 @@ def check_items():
         cr = _state['stats'].get('credits') or 0
         bought = False
         n = 10 - hp
-        if hp < 5 and n > 0 and cr - n * 50 >= _cr_floor():
+        if hp < 5 and n > 0 and n * 50 <= _spend_budget():
             if buy_item(POTION_HP_ID, n, 're'):
                 log('补货：Health Potion ×%d（%d CR）' % (n, n * 50))
                 bought = True
@@ -1899,7 +1968,7 @@ td.qty{text-align:right}
   <section class="pane" id="p-gear">
     <div class="card">
       <div class="sumrow"><span>当前装备 <b id="g-count">0</b> 件</span><span id="g-upd" style="color:var(--muted)"></span></div>
-      <table><thead><tr><th style="width:52px">槽位</th><th>装备</th><th style="width:120px">类型</th><th style="width:86px">品质</th><th style="width:64px">耐久</th><th style="width:170px">建议</th></tr></thead>
+      <table><thead><tr><th style="width:46px">槽位</th><th>装备</th><th style="width:104px">类型</th><th style="width:74px">品质</th><th style="width:56px">耐久</th><th style="width:150px">建议</th><th style="width:84px">预计售价</th><th style="width:64px">出售</th></tr></thead>
       <tbody id="g-body"></tbody></table>
       <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">保留：品质 ≥ Superior，或符合流派（单手武器/盾/重甲）且 ≥ Average；Crude/Fair 或不符合流派 → 可拆解换 scrap</span></div>
     </div>
@@ -2041,8 +2110,8 @@ async function loadGear(force){
   if(!it.length && !force){return loadGear(true);}
   $('g-count').textContent=it.length;
   $('g-upd').textContent=d.ts?('更新于 '+new Date(d.ts*1000).toLocaleTimeString()):'';
-  $('g-body').innerHTML=it.map(r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${esc(r.type||'')}</td><td>${esc(r.qname||'')}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td></tr>`).join('')||'<tr><td colspan="6" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
- }catch(e){$('g-body').innerHTML='<tr><td colspan="6">加载失败</td></tr>';}
+  $('g-body').innerHTML=it.map(r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${esc(r.type||'')}</td><td>${esc(r.qname||'')}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?('≈'+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`).join('')||'<tr><td colspan="8" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
+ }catch(e){$('g-body').innerHTML='<tr><td colspan="8">加载失败</td></tr>';}
 }
 $('btnGear').onclick=()=>loadGear(true);
 document.querySelectorAll('.tabs button').forEach(t=>t.onclick=()=>{
@@ -2176,7 +2245,8 @@ class H(BaseHTTPRequestHandler):
                               'gear': a['state'].get('gear') or {},
                               'arena': _arena_of(a['state']['stats'].get('level')),
                               'today': {'credits': d.get('credits', 0), 'exp': d.get('exp', 0),
-                                        'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values())},
+                                        'items': sum(v.get('count', 0) for v in (d.get('items') or {}).values()),
+                                        'spent': (t.get('day_spent', 0) if t.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0)},
                               'total': {'credits': t.get('credits', 0), 'exp': t.get('exp', 0),
                                         'wins': t.get('wins', 0), 'losses': t.get('losses', 0),
                                         'cycles': t.get('cycles', 0), 'since': t.get('since', ''),
