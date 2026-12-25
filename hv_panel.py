@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.9'
+VERSION = '0.2.0'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -60,6 +60,15 @@ def _grind_floor():
 
 
 DAWN_HOLD_MIN = 120   # 旧固定 hold（0.0.11 起已由动态下限取代，仅保留常量）
+
+
+def _poll_sec():
+    """轮询间隔（秒）：等体力 / 空闲刷新都用它，config.poll_sec 默认 300"""
+    try:
+        v = int(CFG.get('poll_sec', 300) or 300)
+        return max(30, min(3600, v))
+    except Exception:
+        return 300
 
 
 def _cr_floor():
@@ -1744,8 +1753,10 @@ def _cycle_pass(world='main'):
     w['status'] = '已停止'
 
 
-def _wait_stamina(world, need, poll=60):
-    """等体力回到 need（体力每小时 +1），每 5 秒看一眼有没有被叫停；每 60 秒 fetch 一次状态（页面别停旧值）"""
+def _wait_stamina(world, need, poll=None):
+    """等体力回到 need（体力每小时 +1），每 5 秒看一眼有没有被叫停；每 poll_sec（默认 300s）fetch 一次状态"""
+    if poll is None:
+        poll = _poll_sec()
     while not _stop.get(world):
         waited = 0
         while waited < poll and not _stop.get(world):
@@ -1882,7 +1893,7 @@ def _worker():
             last = time.time()
             continue
         time.sleep(0.5)
-        if time.time() - last > 45 and ACCOUNTS:
+        if time.time() - last > _poll_sec() and ACCOUNTS:
             rr = (rr + 1) % len(ACCOUNTS)
             aid = list(ACCOUNTS)[rr]
             a = ACCOUNTS[aid]
@@ -2110,6 +2121,7 @@ td.qty{text-align:right}
         <label>花钱控制方式（spend_mode）</label><select id="cfg-spendmode" onchange="updSpendUi()"><option value="daily">按当天余额控制（daily：今天赚的 − 今天已花）</option><option value="total">按总余额控制（total：余额 − cr_floor）</option><option value="both">两者都看，取更严（both）</option></select>
         <label id="crfloor-label">总余额保留线（cr_floor）</label><input id="cfg-crfloor" type="number" min="0" step="50">
         <div class="hint" id="spend-hint" style="margin:-4px 0 8px"></div>
+        <label>状态轮询间隔（poll_sec，秒：等体力/空闲时多久抓一次状态）</label><input id="cfg-poll" type="number" min="30" max="3600" step="30">
         <label>连续模式（auto_loop：有收益就继续，体力不足等回复）</label>
         <select id="cfg-loop"><option value="1">开</option><option value="0">关</option></select>
         <label>小马验证（riddle.enabled）</label><select id="cfg-riddle"><option value="1">开</option><option value="0">关</option></select>
@@ -2191,7 +2203,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-spendmode').value=c.spend_mode||'daily';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -2231,7 +2243,7 @@ function accRow(a){
 $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cookie_set:false}));};
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
- const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),spend_mode:$('cfg-spendmode').value,
+ const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -2410,9 +2422,10 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'spend_mode', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'spend_mode', 'poll_sec', 'character'):
                 out[k] = c.get(k)
             out['cr_floor'] = int(c.get('cr_floor', 200) or 0)
+            out['poll_sec'] = _poll_sec()
             if out.get('spend_mode') not in ('daily', 'total', 'both'):
                 out['spend_mode'] = 'daily'
             out['accounts'] = [{'id': a['id'], 'name': a['name'],
@@ -2571,6 +2584,11 @@ class H(BaseHTTPRequestHandler):
                         pass
                 if data.get('spend_mode') in ('daily', 'total', 'both'):
                     new['spend_mode'] = data['spend_mode']
+                if 'poll_sec' in data:
+                    try:
+                        new['poll_sec'] = max(30, min(3600, int(data['poll_sec'])))
+                    except Exception:
+                        pass
                 accs_in = data.get('accounts')
                 if isinstance(accs_in, list):
                     old = {a['id']: a for a in _acct_list()}
