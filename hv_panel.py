@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.1.5'
+VERSION = '0.1.6'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1719,8 +1719,8 @@ def _cycle_pass(world='main'):
     w['status'] = '已停止'
 
 
-def _wait_stamina(world, need, poll=600):
-    """等体力回到 need（体力每小时 +1），每 5 秒看一眼有没有被叫停"""
+def _wait_stamina(world, need, poll=60):
+    """等体力回到 need（体力每小时 +1），每 5 秒看一眼有没有被叫停；每 60 秒 fetch 一次状态（页面别停旧值）"""
     while not _stop.get(world):
         waited = 0
         while waited < poll and not _stop.get(world):
@@ -2197,7 +2197,7 @@ async function loadGear(force){
   $('g-count').textContent=eq.length; $('g2-count').textContent=sp.length;
   $('g-upd').textContent=d.ts?('更新于 '+new Date(d.ts*1000).toLocaleTimeString()):'';
   const bi=(zh,en)=>zh?`<div>${esc(zh)}</div><div style="color:var(--muted);font-size:11px;line-height:1.25">${esc(en||'')}</div>`:esc(en||'');
-  const row=r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td>${bi(r.type_zh,r.type)}</td><td>${bi(r.qname_zh,r.qname)}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
+  const row=r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td style="text-align:center">${bi(r.type_zh,r.type)}</td><td style="text-align:center">${bi(r.qname_zh,r.qname)}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
   $('g-body').innerHTML=eq.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
   $('g2-body').innerHTML=sp.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">无</td></tr>';
  }catch(e){$('g-body').innerHTML='<tr><td colspan="8">加载失败</td></tr>';}
