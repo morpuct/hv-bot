@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.2'
+VERSION = '0.2.3'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1385,6 +1385,30 @@ def check_items():
         return {}
 
 
+def ensure_battle_items():
+    """把 Health Potion 放进战斗道具栏（Character→Item Inventory 的 Battle Slots 空槽），自动喝药的前提。
+    页面机制：selectionform POST slot=<槽号>&item=<物品id>（槽号 1..5/S1=101/N1=201），无 postoken。"""
+    try:
+        html = _bot.req('/?s=Character&ss=it')
+        i = html.find('id="item_slots"')
+        if i < 0:
+            return False
+        seg = html[i:i + 5000]
+        if 'item_%d' % POTION_HP_ID in seg:
+            return True
+        m = re.search(r'commit_slot\((\d+)\)"><div id="item_(\d+)"', seg)
+        if not m:
+            log('战斗道具栏没有空槽（5 个主槽都用光了），Health Potion 放不进去')
+            return False
+        slot = m.group(1)
+        _bot.req('/?s=Character&ss=it', method='POST', form=[('slot', slot), ('item', str(POTION_HP_ID))])
+        log('已把 Health Potion 放进战斗道具栏（槽位 %s），自动喝药生效' % slot)
+        return True
+    except Exception as e:
+        log('设置战斗道具栏失败: %s' % str(e)[:100])
+        return False
+
+
 def sell_junk():
     """战后清理低品质装备：Salvage 成 scrap（比卖店划算，修装备要用）"""
     try:
@@ -1811,6 +1835,7 @@ def _cycle_pass(world='main'):
         return
     log('战前检查：加点 / 修装备 / 药品 / 换装')
     check_items()
+    ensure_battle_items()
     auto_equip()
     if _state['options'].get('auto_attr'):
         do_attr()
