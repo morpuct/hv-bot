@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.5'
+VERSION = '0.2.6'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1244,22 +1244,31 @@ def gear_snapshot(bot):
     eqhtml = bot.req('/?s=Character&ss=eq')
     slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
     eq, spare = [], []
+    all_cur = {}
     for slot in slots:
         html = bot.req('/?s=Character&ss=eq&equip_slot=%d' % slot)
         items, cur, cond = _slot_items(html)
+        if cur:
+            all_cur[cur] = slot
         e, sp = _gear_rows_for_slot(slot, items, cur, cond)
         eq.extend(e)
         spare.extend(sp)
+    spare = [r for r in spare if not (r.get('id') in all_cur and all_cur[r['id']] != r['slot'])]
     _enrich_gear(eq + spare, bot)
     return {'equipped': eq, 'spare': spare}
 
 
 def auto_equip():
-    """每个槽位挑最优：品质优先，其次按重甲 / 单手武器 / 盾牌偏好；当前装备破到 20% 以下就换另一件"""
+    """每槽位选「我有的最好的」（先按流派偏好 _slot_pref，再比品质），跨槽位统一排：
+    先列候选 → 主手拿最高分 → 副手拿剩下最高分 → 逐槽 POST 换装（避免把好武器留在副手）
+    """
     snap_eq, snap_sp = [], []
+    changed = False
     try:
         eqhtml = _bot.req('/?s=Character&ss=eq')
         slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
+        infos = []
+        all_cur = {}
         for slot in slots:
             url = '/?s=Character&ss=eq&equip_slot=%d' % slot
             html = _bot.req(url)
@@ -1270,25 +1279,29 @@ def auto_equip():
             _e, _sp = _gear_rows_for_slot(slot, items, cur, cond)
             snap_eq.extend(_e)
             snap_sp.extend(_sp)
-            if not items:
+            if cur:
+                all_cur[cur] = slot
+            infos.append((slot, items, cur, cond, tok.group(1)))
+        if all_cur:
+            snap_sp = [r for r in snap_sp if not (r.get('id') in all_cur and all_cur[r['id']] != r['slot'])]
+        taken = {}
+        for slot, items, cur, cond, tok in infos:
+            cands = [it for it in items if it.get('id') not in taken]
+            if not cands:
                 continue
-            def _score(it):
-                return (_slot_pref(slot, it['type']), it['quality'])
-            best = max(items, key=_score)
-            if best['id'] == cur:
-                if cond is not None and cond <= 20 and len(items) > 1:
-                    others = [i for i in items if i['id'] != cur]
-                    best = max(others, key=_score)
-                    log('装备破损(耐久 %s%%)，换装：槽位 %d -> %s' % (cond, slot, best['text']))
-                else:
-                    continue
-            else:
-                log('换装：槽位 %d -> %s' % (slot, best['text']))
-            form = {'postoken': tok.group(1), 'equip_slot': str(slot),
-                    'action': 'equip', 'eqids[]': best['id']}
-            _bot.req('/?s=Character&ss=eq', method='POST', form=form)
+            best = max(cands, key=lambda it: (_slot_pref(slot, it.get('type') or ''), it.get('quality') or 0))
+            taken[best.get('id')] = slot
+            if best.get('id') != cur:
+                log('换装：槽位 %d -> %s' % (slot, (best.get('text') or '').strip()[:50]))
+                form = {'postoken': tok, 'equip_slot': str(slot),
+                        'action': 'equip', 'eqids[]': best['id']}
+                _bot.req('/?s=Character&ss=eq', method='POST', form=form)
+                changed = True
     except Exception as e:
         log('换装失败: %s' % e)
+    if changed:
+        _state.pop('gear', None)
+        return
     if snap_eq or snap_sp:
         try:
             _enrich_gear(snap_eq + snap_sp, _bot)
