@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.1'
+VERSION = '0.3.2'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -77,6 +77,23 @@ def _poll_sec():
         return max(30, min(3600, v))
     except Exception:
         return 300
+
+
+RARE_ARMOR_TIERS = ('phase', 'shade', 'power')
+
+
+def _repair_min_q():
+    """自动维修的品质下限（config.repair_min_q，1-8，默认 3=中等）"""
+    try:
+        q = int(CFG.get('repair_min_q', 3))
+    except Exception:
+        q = 3
+    return max(1, min(8, q))
+
+
+def _repair_rare_only():
+    """只修稀有档装备（Phase/Shade/Power），config.repair_rare_only"""
+    return bool(CFG.get('repair_rare_only', False))
 
 
 def _cr_floor():
@@ -846,15 +863,27 @@ def do_repair():
         all_ids = sorted(eqitems.keys())
         if not all_ids:
             return
-        # 只修品质 >= REPAIR_MIN_Q 的装备；垃圾（Crude/Fair）不修，坏了就拆/换掉
-        ids, _skip = [], []
+        # 只修品质 >= repair_min_q 的装备；可选只修稀有档（Phase/Shade/Power）
+        rq = _repair_min_q()
+        ro = _repair_rare_only()
+        ids, _skip, _skipr = [], [], []
         for i in all_ids:
             _t = ((eqitems.get(i) or {}).get('t') or '').strip()
             _q = QUALITY.get(_t.split(' ')[0], 0) if _t else 0
-            (ids if _q >= REPAIR_MIN_Q else _skip).append(i)
+            if _q < rq:
+                _skip.append(i)
+                continue
+            if ro and not any(w in RARE_ARMOR_TIERS for w in _t.lower().split()):
+                _skipr.append(i)
+                continue
+            ids.append(i)
         if _skip:
-            log('修理：跳过 %d 件低品质不修（%s）' % (
-                len(_skip), '、'.join(((eqitems.get(i) or {}).get('t') or '?') for i in _skip)[:60]))
+            log('修理：跳过 %d 件品质低于「%s」不修（%s）' % (
+                len(_skip), QUALITY_ZH.get(rq, rq),
+                '、'.join(((eqitems.get(i) or {}).get('t') or '?') for i in _skip)[:60]))
+        if _skipr:
+            log('修理：跳过 %d 件非稀有档不修（%s）' % (
+                len(_skipr), '、'.join(((eqitems.get(i) or {}).get('t') or '?') for i in _skipr)[:60]))
         if not ids:
             return
         have = {k: int((v or {}).get('c', 0) or 0) for k, v in itemdata.items()}
@@ -2413,7 +2442,7 @@ td.qty{text-align:right}
         <button class="btn ghost" id="btnRfsh" title="立刻去游戏读一次角色状态（体力/CR/经验）">刷新状态</button>
       </div>
       <div class="swrow"><span>自动清理（拆解垃圾装备换 scrap）</span><button class="sw" id="sw-clean"><i></i></button></div>
-      <div class="swrow"><span>自动维修（只修品质 ≥ 平均(3) 的装备，垃圾不修）</span><button class="sw" id="sw-repair"><i></i></button></div>
+      <div class="swrow"><span>自动维修（只修品质 ≥ 设定下限的装备，下限在「设置」页；默认 中等 Average）</span><button class="sw" id="sw-repair"><i></i></button></div>
       <div class="swrow"><span>自动加点</span><button class="sw" id="sw-attr"><i></i></button></div>
     </div>
   </div>
@@ -2480,6 +2509,8 @@ td.qty{text-align:right}
         <label>HV 请求代理（proxy）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>e-hentai 代理（eh_proxy：Dawn 奖励 / GP 行情用）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>体力阈值（min_stamina）</label><input id="cfg-min" type="number" min="0" max="99">
+        <label>自动维修品质下限（repair_min_q：只修 ≥ 该品质的装备）</label><select id="cfg-repairq"><option value="1">1 粗糙（Crude）</option><option value="2">2 普通（Fair）</option><option value="3">3 中等（Average）</option><option value="4">4 上等（Superior）</option><option value="5">5 精良（Exquisite）</option><option value="6">6 史诗（Magnificent）</option><option value="7">7 传奇（Legendary）</option><option value="8">8 无双（Peerless）</option></select>
+        <label>只修稀有档装备（repair_rare_only：仅 Phase / Shade / Power 档）</label><select id="cfg-repairrare"><option value="0">否（按上面的品质下限）</option><option value="1">是（只修稀有档）</option></select>
         <label>花钱控制方式（spend_mode）</label><select id="cfg-spendmode" onchange="updSpendUi()"><option value="daily">按当天余额控制（daily：今天赚的 − 今天已花）</option><option value="total">按总余额控制（total：余额 − cr_floor）</option><option value="both">两者都看，取更严（both）</option></select>
         <label id="dailyfloor-label">当天余额保留线（daily_floor）</label><input id="cfg-dailyfloor" type="number" min="0" step="50">
         <label id="crfloor-label">总余额保留线（cr_floor）</label><input id="cfg-crfloor" type="number" min="0" step="50">
@@ -2572,7 +2603,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-dailyfloor').value=c.daily_floor??0;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;$('cfg-runat').value=c.run_at||'08:00';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-repairq').value=String(c.repair_min_q??3);$('cfg-repairrare').value=c.repair_rare_only?'1':'0';$('cfg-crfloor').value=c.cr_floor??200;$('cfg-dailyfloor').value=c.daily_floor??0;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;$('cfg-runat').value=c.run_at||'08:00';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -2613,7 +2644,7 @@ function accRow(a){
 $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cookie_set:false}));};
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
- const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),daily_floor:Number($('cfg-dailyfloor').value||0),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),run_at:($('cfg-runat').value||'08:00'),
+ const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),repair_min_q:Number($('cfg-repairq').value||3),repair_rare_only:$('cfg-repairrare').value==='1',cr_floor:Number($('cfg-crfloor').value||200),daily_floor:Number($('cfg-dailyfloor').value||0),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),run_at:($('cfg-runat').value||'08:00'),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -2794,13 +2825,15 @@ class H(BaseHTTPRequestHandler):
         elif u.path == '/api/config':
             c = CFG
             out = {}
-            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'daily_floor', 'spend_mode', 'poll_sec', 'run_at', 'character'):
+            for k in ('proxy', 'eh_proxy', 'min_stamina', 'auto_loop', 'cr_floor', 'daily_floor', 'spend_mode', 'poll_sec', 'run_at', 'character', 'repair_min_q', 'repair_rare_only'):
                 out[k] = c.get(k)
             if not re.match(r'^\d{1,2}:\d{2}$', str(out.get('run_at') or '')):
                 out['run_at'] = '08:00'
             out['cr_floor'] = int(c.get('cr_floor', 200) or 0)
             out['daily_floor'] = _daily_floor()
             out['poll_sec'] = _poll_sec()
+            out['repair_min_q'] = _repair_min_q()
+            out['repair_rare_only'] = _repair_rare_only()
             if out.get('spend_mode') not in ('daily', 'total', 'both'):
                 out['spend_mode'] = 'daily'
             out['accounts'] = [{'id': a['id'], 'name': a['name'],
@@ -2969,6 +3002,13 @@ class H(BaseHTTPRequestHandler):
                         new['poll_sec'] = max(30, min(3600, int(data['poll_sec'])))
                     except Exception:
                         pass
+                if 'repair_min_q' in data:
+                    try:
+                        new['repair_min_q'] = max(1, min(8, int(data['repair_min_q'])))
+                    except Exception:
+                        pass
+                if 'repair_rare_only' in data:
+                    new['repair_rare_only'] = bool(data['repair_rare_only'])
                 if 'run_at' in data:
                     _ra = str(data.get('run_at') or '').strip()
                     if re.match(r'^\d{1,2}:\d{2}$', _ra):
