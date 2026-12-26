@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.13'
+VERSION = '0.3.0'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1133,6 +1133,38 @@ def _slot_pref(slot, type_label):
     return 0
 
 
+def _armor_tier(it):
+    """防具档位（按获取难度，朋友「正经人」口径）：
+    杀戮-动力甲 > 杀戮-重甲 > 动力甲 > 重甲(板/链/反应) > 轻甲 > 布甲"""
+    txt = ((it.get('text') or '') + ' ' + (it.get('type') or '')).lower()
+    tp = (it.get('type') or '').lower()
+    slaughter = ('slaughter' in txt) or ('杀戮' in txt)
+    power = 'power' in tp
+    heavy = any(k in tp for k in HEAVY_ARMOR)
+    if slaughter and power:
+        return 5
+    if slaughter and heavy:
+        return 4
+    if power:
+        return 3
+    if heavy:
+        return 2
+    if any(k in tp for k in LIGHT_ARMOR):
+        return 1
+    return 0
+
+
+def _equip_key(slot, it):
+    """换装排序键：先把「能用」放前面（❌=broken 排最后），武器看槽位偏好再比品质；
+    防具先比 _armor_tier 档位再比品质再比流派偏好"""
+    q = it.get('quality') or 0
+    p = _slot_pref(slot, it.get('type') or '')
+    usable = 0 if it.get('broken') else 1
+    if slot in (1, 2):
+        return (usable, p, q)
+    return (usable, _armor_tier(it), q, p)
+
+
 def _slot_items(html):
     """解析装备槽页面：返回 (候选项列表, 当前装备id, 当前耐久%)"""
     items = []
@@ -1150,7 +1182,8 @@ def _slot_items(html):
         for name, rank in QUALITY.items():
             if name in txt:
                 q = rank
-        items.append({'id': m.group(1), 'type': cur_type, 'quality': q, 'text': txt[:60]})
+        items.append({'id': m.group(1), 'type': cur_type, 'quality': q, 'text': txt[:60],
+                      'broken': ('❌' in txt) or ('❌' in tr)})
     mcur = re.search(r'showequipped_eqid\s*=\s*(\d+)', html)
     cur = mcur.group(1) if mcur else None
     mcond = re.search(r'Condition:\s*(\d+)%', html)
@@ -1159,7 +1192,15 @@ def _slot_items(html):
 
 
 QUALITY_NAME = {v: k for k, v in QUALITY.items()}
-QUALITY_ZH = {1: '劣质', 2: '尚可', 3: '普通', 4: '优良', 5: '精良', 6: '华丽', 7: '传说', 8: '无双'}
+QUALITY_ZH = {1: '粗糙', 2: '普通', 3: '中等', 4: '上等', 5: '精良', 6: '史诗', 7: '传奇', 8: '无双'}
+
+
+def _zclean(x):
+    """去掉 Wiki 词典译名里的装饰符/注释括号（⚔️短剑(单) → 短剑）"""
+    x = re.sub(r'[\(（][^\)）]*[\)）]', '', str(x or ''))
+    x = re.sub(r'[*✧☆✪☯𖣔]', '', x)
+    x = re.sub(r'[^\u4e00-\u9fffA-Za-z0-9+\- ]', '', x)
+    return re.sub(r'\s+', ' ', x).strip()
 TYPE_ZH = {'plate armor': '板甲', 'chain armor': '锁甲', 'leather armor': '皮甲', 'cloth armor': '布甲',
            'shortsword': '短剑', 'dagger': '匕首', 'axe': '斧', 'club': '棍棒', 'rapier': '细剑',
            'wakizashi': '胁差', 'staff': '法杖', 'shield': '盾牌', 'buckler': '小圆盾',
@@ -1168,7 +1209,8 @@ TYPE_ZH = {'plate armor': '板甲', 'chain armor': '锁甲', 'leather armor': '�
 
 def _type_zh(tp):
     t = (tp or '').lower()
-    z = TYPE_ZH.get(t)
+    z = _zclean(ZH_NAMES.get(tp or '')) if (tp or '') in ZH_NAMES else ''
+    z = z or TYPE_ZH.get(t)
     if not z and 'armor' in t:
         if any(k in t for k in CLOTH_ARMOR):
             z = '布甲'
@@ -1206,38 +1248,58 @@ ITEM_SUFFIX_ZH = {'Focus': '专注', 'Protection': '防护', 'Negation': '抵消
 
 
 def _item_zh(nm):
-    """把英文装备名翻成中文（品质+底材+后缀）；有未收录词就返空（界面只显示英文）"""
+    """装备名中文：优先用 items_zh.json（Wiki 口径，和参考脚本同一份词典）——
+    品质词直接查词典（Crude 粗糙 / Fair 普通 / Average 中等 / Superior 上等 …），
+    底材按词拼（板甲+胸甲），后缀整段查（of Protection → 保护）；
+    词典里没有的才退回本地小词表；还是翻不出就返回空（界面只显示英文）"""
     try:
         s0 = nm or ''
         m = re.search(r'[A-Za-z]', s0)
         if not m:
             return ''
-        toks = s0[m.start():].strip().split()
+        s1 = s0[m.start():].strip()
+        suf_raw = ''
+        mm = re.search(r'\s+(of\s+.+)$', s1)
+        if mm:
+            suf_raw = mm.group(1).strip()
+            s1 = s1[:mm.start()].strip()
+        toks = s1.split()
         if not toks:
             return ''
-        qz = ITEM_Q_ZH.get(toks[0], '')
+        qw = toks[0]
+        qz = _zclean(ZH_NAMES.get(qw) or QUALITY_ZH.get(QUALITY.get(qw, 0), '') or ITEM_Q_ZH.get(qw, ''))
         rest = toks[1:]
-        low = [x.lower() for x in rest]
-        i = low.index('of') if 'of' in low else len(rest)
-        base, suf = rest[:i], rest[i + 1:]
         bz = ''
-        for w in base:
-            w = w.strip(',')
-            z = ITEM_ARMOR_ZH.get(w) or ITEM_PIECE_ZH.get(w) or ITEM_WEAPON_ZH.get(w)
-            if not z:
-                return qz or ''
-            bz += z
+        if rest and ' '.join(rest) in ZH_NAMES:
+            bz = _zclean(ZH_NAMES[' '.join(rest)])
+        else:
+            for w in rest:
+                w = w.strip(',')
+                z = ZH_NAMES.get(w) or ITEM_ARMOR_ZH.get(w) or ITEM_PIECE_ZH.get(w) or ITEM_WEAPON_ZH.get(w)
+                if not z:
+                    bz = ''
+                    break
+                bz += _zclean(z)
         sz = ''
-        for w in suf:
-            w = w.strip(',')
-            if w not in ITEM_SUFFIX_ZH:
-                sz = ''
-                break
-            sz += ITEM_SUFFIX_ZH[w]
-        out = (qz or '') + bz
+        if suf_raw:
+            v = ZH_NAMES.get(suf_raw) or ZH_NAMES.get('of ' + suf_raw[3:])
+            if v:
+                sz = _zclean(v)
+            else:
+                # 逐词拼后缀（本地词表兜底）
+                parts = []
+                ok = True
+                for w in suf_raw.split()[1:]:
+                    z = ZH_NAMES.get(w) or ITEM_SUFFIX_ZH.get(w)
+                    if not z:
+                        ok = False
+                        break
+                    parts.append(_zclean(z))
+                sz = ''.join(parts) if ok else ''
+        out = (qz or '') + (bz or '')
         if sz:
             out += '·' + sz
-        return out or (qz or '')
+        return out or qz or ''
     except Exception:
         return ''
 
@@ -1259,7 +1321,7 @@ def _gear_rows_for_slot(slot, items, cur=None, cond=None):
         return eq_rows, spare_rows
 
     def _sc(it):
-        return (it.get('quality') or 0, _slot_pref(slot, it.get('type') or ''))
+        return _equip_key(slot, it)
 
     scored = sorted(items, key=_sc, reverse=True)
     best = scored[0]
@@ -1382,7 +1444,7 @@ def auto_equip():
             cands = [it for it in items if it.get('id') not in taken]
             if not cands:
                 continue
-            best = max(cands, key=lambda it: (it.get('quality') or 0, _slot_pref(slot, it.get('type') or '')))
+            best = max(cands, key=lambda it: _equip_key(slot, it))
             taken[best.get('id')] = slot
             if best.get('id') != cur:
                 log('换装：槽位 %d -> %s' % (slot, (best.get('text') or '').strip()[:50]))
@@ -1515,41 +1577,83 @@ def ensure_battle_items():
         return False
 
 
-def sell_junk():
-    """战后清理：Armory→Salvage 把「同槽有更好的」的备件拆成 scrap。
-    优先按装备快照里的「可清理」清单（与用户定下的“同槽≥2件才留好卖差”一致）；
-    没有快照时退回旧判据：只拆未穿的 Crude/Fair。正在穿着的本来就不能拆（页面不给）。"""
+def _market_sell_scraps():
+    """把背包里的废料（Scrap Cloth/Leather/Metal/Wood）按当前最高买单价挂市场卖掉，
+    再把 Market Balance 提现回账户；返回净得 CR（参考脚本做法）"""
+    total = 0
     try:
-        url = '/?s=Bazaar&ss=am&screen=salvage&filter=equipped'
+        it = _bot.req('/?s=Character&ss=it')
+        idmap = {}
+        for m in re.finditer(r'id="item_(\d+)"[^>]*>([^<]+)</div></td><td>(\d+)</td>', it):
+            idmap[m.group(2).strip()] = (m.group(1), int(m.group(3)))
+        for name in ('Scrap Cloth', 'Scrap Leather', 'Scrap Metal', 'Scrap Wood'):
+            if name not in idmap:
+                continue
+            iid, cnt = idmap[name]
+            if cnt <= 0:
+                continue
+            url = '/?s=Bazaar&ss=mk&screen=browseitems&filter=ma&itemid=%s' % iid
+            h = _bot.req(url)
+            mt = re.search(r'name="marketoken" value="([^"]+)"', h)
+            if not mt:
+                continue
+            # 最高买单价（Listed Buy Orders 第一行）；不要抓 autofill_from_buy_order（那是 Min Overbid 提示）
+            mp = re.search(r'Listed Buy Orders.*?Count Price Total\s+[\d,]+\s+([\d,]+)\s*C', text_of(h), re.S)
+            if not mp:
+                continue
+            price = int(mp.group(1).replace(',', ''))
+            _bot.req(url, method='POST', form={
+                'marketoken': mt.group(1), 'sellorder_batchcount': str(cnt),
+                'sellorder_batchprice': str(price), 'sellorder_update': 'Place Sell Order'})
+            log('卖废料：%s ×%d @ %d C' % (name, cnt, price))
+        # 市场余额提现回账户
+        h = _bot.req('/?s=Bazaar&ss=mk')
+        t = text_of(h)
+        mb = re.search(r'Market Balance ([\d,]+) C', t)
+        bal = int(mb.group(1).replace(',', '')) if mb else 0
+        mt = re.search(r'name="marketoken" value="([^"]+)"', h)
+        btn = re.search(r'<input[^>]*name="account_withdraw"[^>]*>', h)
+        if bal > 0 and mt and btn:
+            val = re.search(r'value="([^"]*)"', btn.group(0))
+            _bot.req('/?s=Bazaar&ss=mk', method='POST', form={
+                'marketoken': mt.group(1), 'account_amount': str(bal),
+                'account_withdraw': val.group(1) if val else '▲ Withdraw ▲'})
+            total = bal
+    except Exception as e:
+        log('卖废料失败: %s' % str(e)[:80])
+    return total
+
+
+def sell_junk():
+    """战后清理（参考脚本做法）：把包里所有「没穿在身上」的装备全部拆解成材料（残骸自动卖店换 CR），
+    拆出来的废料再挂市场按最高买单价卖掉 + 提现。"""
+    try:
+        url = '/?s=Bazaar&ss=am&screen=salvage'
         html = _bot.req(url)
         tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-        g = _state.get('gear') or {}
-        allowed = {str(r.get('id')) for r in (g.get('spare') or [])
-                   if (r.get('advice') or '').startswith('可清理')}
-        ids, names = [], []
-        for row in re.findall(r'<tr[^>]*>.*?</tr>', html, re.S):
-            if 'eqids[]' not in row:
-                continue
-            m = re.search(r'name="eqids\[\]"[^>]*value="(\d+)"', row)
-            if not m:
-                continue
-            rid = m.group(1)
-            txt = strip_tags(row)
-            if allowed:
-                if rid not in allowed:
-                    continue
-            elif not re.search(r'\b(Crude|Fair)\b', txt):
-                continue
-            ids.append(rid)
-            names.append(txt[:40])
-        ids = sorted(set(ids))
+        ids = sorted(set(re.findall(r'name="eqids\[\]"[^>]*value="(\d+)"', html)))
         if not tok or not ids:
-            log('拆解：没有可拆的备件')
-            return
-        _bot.req(url, method='POST', form={'postoken': tok.group(1), 'eqids[]': ids})
-        log('拆解：%d 件 -> scrap（%s）' % (len(ids), '；'.join(names)[:80]))
+            log('拆装备：没有可拆的闲置装备')
+        else:
+            form = [('postoken', tok.group(1))] + [('eqids[]', i) for i in ids] + [('sell_salvage', 'on')]
+            resp = _bot.req(url, method='POST', form=form)
+            t = text_of(resp)
+            mcr = re.search(r'Sold the salvage remains for ([\d,]+) Credits?', t)
+            total = int(mcr.group(1).replace(',', '')) if mcr else 0
+            mats = re.findall(r'Acquired (\d+)x ([A-Z][A-Za-z\-]*(?: [A-Z][A-Za-z\-]*)*)', t)
+            mat_str = '、'.join('%s×%s' % (n.strip(), c) for c, n in mats)
+            if total:
+                add_drop('cr', 'Credits', total)
+                _cycle['cr'] += total
+            log('拆装备：%d 件闲置装备 → 残骸卖店 +%s CR%s' % (
+                len(ids), total, ('，材料：' + mat_str) if mat_str else ''))
+        scrap_total = _market_sell_scraps()
+        if scrap_total:
+            add_drop('cr', 'Credits', scrap_total)
+            _cycle['cr'] += scrap_total
+            log('卖废料到账：+%s CR' % scrap_total)
     except Exception as e:
-        log('拆解失败: %s' % e)
+        log('拆装备失败: %s' % e)
 
 
 def do_bloodring(world='main'):
@@ -1839,6 +1943,14 @@ def run_arena(world='main'):
             w['arena_defeat'] = True
             _cycle['losses'] += 1
             _al += 1
+            if not w.get('arena_lowered'):
+                w['arena_lowered'] = True
+                if maybe_lower_difficulty():
+                    log('竞技场失败 → 降一档，继续打剩下的挑战')
+                else:
+                    log('竞技场失败 → 已是最低档，继续打剩下的挑战')
+            else:
+                log('竞技场失败 → 今日已降过档，继续打剩下的挑战')
         elif any('Victorious' in l for l in logs):
             w['arena_won'] = True
             _cycle['wins'] += 1
@@ -1849,9 +1961,9 @@ def run_arena(world='main'):
         for ln in logs[-6:]:
             log('  ' + ln[:90])
         w['round'] = 0
-        if _result['defeat']:
-            log('竞技场失败，结束本次竞技场')
-            break
+    # 全部挑战都赢（没输过）→ 明天升一档
+    if w.get('arena_won') and not w.get('arena_defeat'):
+        maybe_raise_difficulty()
     w['status'] = '竞技场完成'
     if _aw + _al:
         send_event('🏟 竞技场清完：%d 胜 %d 负（今日可打 %d 场）' % (_aw, _al, len(ids)))
@@ -1910,6 +2022,7 @@ def _cycle_pass(world='main'):
     w['round'] = 0
     w['arena_won'] = False
     w['arena_defeat'] = False
+    w['arena_lowered'] = False
     w['grind_defeat'] = False
     for _k in _cycle:
         _cycle[_k] = 0 if isinstance(_cycle[_k], int) else ''
@@ -1972,10 +2085,6 @@ def _cycle_pass(world='main'):
     _totals['arena_day'] = time.strftime('%Y-%m-%d', time.gmtime())
     save_totals()
     if not _stop.get(world):
-        if w.get('arena_defeat'):
-            maybe_lower_difficulty()
-        elif w.get('arena_won'):
-            maybe_raise_difficulty()
         st = fetch_status()
         _sync_stats(st)
         if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA:
