@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.10'
+VERSION = '0.2.11'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1186,11 +1186,68 @@ def _qname_zh(it):
     return QUALITY_ZH.get(q, '')
 
 
+ITEM_Q_ZH = {'Crude': '劣质', 'Fair': '尚可', 'Average': '普通', 'Superior': '优良', 'Exquisite': '精良',
+             'Magnificent': '华丽', 'Legendary': '传说', 'Peerless': '无双', 'Ultimate': '究极'}
+ITEM_ARMOR_ZH = {'Plate': '板甲', 'Chain': '锁甲', 'Leather': '皮甲', 'Kevlar': '凯夫拉甲', 'Drakehide': '龙皮甲',
+                 'Shade': '暗影甲', 'Power': '力量甲', 'Reactive': '反应甲', 'Phase': '相位甲',
+                 'Cotton': '棉布甲', 'Gossamer': '薄纱甲', 'Ironsilk': '铁丝甲'}
+ITEM_PIECE_ZH = {'Cuirass': '胸甲', 'Breastplate': '胸甲', 'Robe': '长袍', 'Robes': '长袍', 'Leggings': '护腿',
+                 'Greaves': '护胫', 'Helmet': '头盔', 'Gauntlets': '护手', 'Gloves': '手套',
+                 'Sabatons': '战靴', 'Boots': '靴子', 'Shield': '盾', 'Buckler': '小圆盾',
+                 'Kite': '鸢盾', 'Tower': '塔盾', 'Force': '力场盾'}
+ITEM_WEAPON_ZH = {'Shortsword': '短剑', 'Longsword': '长剑', 'Sword': '剑', 'Axe': '战斧', 'Club': '棍棒',
+                  'Rapier': '细剑', 'Wakizashi': '胁差', 'Dagger': '匕首', 'Staff': '法杖'}
+ITEM_SUFFIX_ZH = {'Focus': '专注', 'Protection': '防护', 'Negation': '抵消', 'Warding': '守护',
+                  'Dampening': '抑制', 'Thrice-blessed': '三重祝福', 'Nimble': '灵巧',
+                  'Thunder-charged': '蓄雷', 'the': '', 'of': '', 'Dexterity': '敏捷',
+                  'Slaughter': '屠杀', 'Balance': '均衡', 'Breeze': '微风', 'Frost': '冰霜',
+                  'Flame': '烈焰', 'Lightning': '闪电', 'the Thunder': '雷霆', 'the Flame': '烈焰',
+                  'the Frost': '冰霜'}
+
+
+def _item_zh(nm):
+    """把英文装备名翻成中文（品质+底材+后缀）；有未收录词就返空（界面只显示英文）"""
+    try:
+        s0 = nm or ''
+        m = re.search(r'[A-Za-z]', s0)
+        if not m:
+            return ''
+        toks = s0[m.start():].strip().split()
+        if not toks:
+            return ''
+        qz = ITEM_Q_ZH.get(toks[0], '')
+        rest = toks[1:]
+        low = [x.lower() for x in rest]
+        i = low.index('of') if 'of' in low else len(rest)
+        base, suf = rest[:i], rest[i + 1:]
+        bz = ''
+        for w in base:
+            w = w.strip(',')
+            z = ITEM_ARMOR_ZH.get(w) or ITEM_PIECE_ZH.get(w) or ITEM_WEAPON_ZH.get(w)
+            if not z:
+                return qz or ''
+            bz += z
+        sz = ''
+        for w in suf:
+            w = w.strip(',')
+            if w not in ITEM_SUFFIX_ZH:
+                sz = ''
+                break
+            sz += ITEM_SUFFIX_ZH[w]
+        out = (qz or '') + bz
+        if sz:
+            out += '·' + sz
+        return out or (qz or '')
+    except Exception:
+        return ''
+
+
 def _gear_row(slot, it, cond):
-    """一件装备一行（建议由 _gear_rows_for_slot 填）；type/qname 英文原值，type_zh/qname_zh 中文"""
+    """一件装备一行（建议由 _gear_rows_for_slot 填）；type/qname/name 英文原值，*_zh 中文"""
     tp = it.get('type') or ''
     q = it.get('quality') or 0
-    return {'slot': slot, 'id': it.get('id'), 'name': (it.get('text') or '').strip()[:80], 'type': tp,
+    nm = (it.get('text') or '').strip()[:80]
+    return {'slot': slot, 'id': it.get('id'), 'name': nm, 'name_zh': _item_zh(nm), 'type': tp,
             'type_zh': _type_zh(tp), 'q': q, 'qname': QUALITY_NAME.get(q, '?'), 'qname_zh': _qname_zh(it),
             'cond': cond, 'advice': '', 'sell_filter': _sell_filter_for(tp)}
 
@@ -2293,12 +2350,12 @@ td.qty{text-align:right}
   <section class="pane" id="p-gear">
     <div class="card">
       <div class="sumrow"><span>已装备 <b id="g-count">0</b> 件</span><span id="g-upd" style="color:var(--muted)"></span></div>
-      <table><thead><tr><th style="width:44px">槽位</th><th>装备</th><th style="width:120px">类型</th><th style="width:112px">品质</th><th style="width:52px">耐久</th><th style="width:160px">建议</th><th style="width:76px">预计售价</th><th style="width:52px">出售</th></tr></thead>
+      <table><thead><tr><th style="width:64px;text-align:center">槽位</th><th>装备</th><th style="width:120px;text-align:center">类型</th><th style="width:112px;text-align:center">品质</th><th style="width:56px;text-align:center">耐久</th><th style="width:160px">建议</th><th style="width:84px;text-align:center">预计售价</th><th style="width:56px;text-align:center">出售</th></tr></thead>
       <tbody id="g-body"></tbody></table>
     </div>
     <div class="card" style="margin-top:12px">
       <div class="sumrow"><span>未装备（背包里） <b id="g2-count">0</b> 件</span></div>
-      <table><thead><tr><th style="width:44px">槽位</th><th>装备</th><th style="width:120px">类型</th><th style="width:112px">品质</th><th style="width:52px">耐久</th><th style="width:160px">建议</th><th style="width:76px">预计售价</th><th style="width:52px">出售</th></tr></thead>
+      <table><thead><tr><th style="width:64px;text-align:center">槽位</th><th>装备</th><th style="width:120px;text-align:center">类型</th><th style="width:112px;text-align:center">品质</th><th style="width:56px;text-align:center">耐久</th><th style="width:160px">建议</th><th style="width:84px;text-align:center">预计售价</th><th style="width:56px;text-align:center">出售</th></tr></thead>
       <tbody id="g2-body"></tbody></table>
       <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">规则：同槽位 ≥2 件才「留好卖差」；只有 1 件就不卖。售价：背包里的取卖店实价（无≈），身上的不在卖店列表 → 用同批参考价（≈）</span></div>
     </div>
@@ -2353,6 +2410,7 @@ function renderTabs(){
     el.appendChild(b);
   }
 }
+var SLOT_ZH={1:'主手',2:'副手',11:'身体',12:'腿',13:'头',14:'手',15:'脚'};
 var DIFF_ZH={normal:'普通',hard:'困难',nightmare:'噩梦',hell:'地狱',nintendo:'任天堂',iwbth:'IWBTH',pfudor:'彩虹小马'};
 var DIFF_MULT={normal:1,hard:2,nightmare:3,hell:5,nintendo:10,iwbth:15,pfudor:20};
 function diffLabel(d){if(!d)return '-';var k=String(d).toLowerCase();if(DIFF_ZH[k])return DIFF_ZH[k]+'（'+d+'）×'+DIFF_MULT[k];return d;}
@@ -2467,7 +2525,7 @@ async function loadGear(force){
   $('g-count').textContent=eq.length; $('g2-count').textContent=sp.length;
   $('g-upd').textContent=d.ts?('更新于 '+new Date(d.ts*1000).toLocaleTimeString()):'';
   const bi=(zh,en)=>zh?`<div>${esc(zh)}</div><div style="color:var(--muted);font-size:11px;line-height:1.25">${esc(en||'')}</div>`:esc(en||'');
-  const row=r=>`<tr><td>${r.slot}</td><td>${esc(r.name)}</td><td style="text-align:center">${bi(r.type_zh,r.type)}</td><td style="text-align:center">${bi(r.qname_zh,r.qname)}</td><td>${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td>${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td>${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
+  const row=r=>`<tr><td style="text-align:center">${bi(SLOT_ZH[r.slot]||r.slot,String(r.slot))}</td><td>${bi(r.name_zh,r.name)}</td><td style="text-align:center">${bi(r.type_zh,r.type)}</td><td style="text-align:center">${bi(r.qname_zh,r.qname)}</td><td style="text-align:center">${r.cond==null?'-':r.cond+'%'}</td><td>${esc(r.advice||'')}</td><td style="text-align:center">${r.price?((r.exact?'':'≈')+r.price+' C'):'-'}</td><td style="text-align:center">${r.url?`<a href="${esc(r.url)}" target="_blank" rel="noopener">去卖</a>`:'-'}</td></tr>`;
   $('g-body').innerHTML=eq.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">暂无（点刷新装备）</td></tr>';
   $('g2-body').innerHTML=sp.map(row).join('')||'<tr><td colspan="8" style="color:var(--muted)">无</td></tr>';
  }catch(e){$('g-body').innerHTML='<tr><td colspan="8">加载失败</td></tr>';}
