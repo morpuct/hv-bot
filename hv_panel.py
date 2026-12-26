@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.2'
+VERSION = '0.3.3'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1452,6 +1452,7 @@ def auto_equip():
         eqhtml = _bot.req('/?s=Character&ss=eq')
         slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
         infos = []
+        broke = set()
         all_cur = {}
         for slot in slots:
             url = '/?s=Character&ss=eq&equip_slot=%d' % slot
@@ -1460,6 +1461,7 @@ def auto_equip():
             if not tok:
                 continue
             items, cur, cond = _slot_items(html)
+            broke.update(it.get('id') for it in items if it.get('broken'))
             _e, _sp = _gear_rows_for_slot(slot, items, cur, cond)
             snap_eq.extend(_e)
             snap_sp.extend(_sp)
@@ -1468,6 +1470,8 @@ def auto_equip():
             infos.append((slot, items, cur, cond, tok.group(1)))
         if all_cur:
             snap_sp = [r for r in snap_sp if not (r.get('id') in all_cur and all_cur[r['id']] != r['slot'])]
+        if broke:
+            _state['broken_ids'] = sorted(x for x in broke if x)
         taken = {}
         for slot, items, cur, cond, tok in infos:
             cands = [it for it in items if it.get('id') not in taken]
@@ -1654,15 +1658,27 @@ def _market_sell_scraps():
 
 
 def sell_junk():
-    """战后清理（参考脚本做法）：把包里所有「没穿在身上」的装备全部拆解成材料（残骸自动卖店换 CR），
-    拆出来的废料再挂市场按最高买单价卖掉 + 提现。"""
+    """战后清理（整轮最后只跑一次）：只把「已损坏(❌)」且没穿在身上的装备拆成材料（残骸卖店），
+    还能穿的备件留着当替补（坏了才有得换）；废料挂市场按最高买单价卖掉 + 提现。"""
     try:
         url = '/?s=Bazaar&ss=am&screen=salvage'
         html = _bot.req(url)
         tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-        ids = sorted(set(re.findall(r'name="eqids\[\]"[^>]*value="(\d+)"', html)))
+        bid = set(_state.get('broken_ids') or [])
+        ids, keep = [], 0
+        for tr in re.findall(r'<tr[^>]*>.*?</tr>', html, re.S):
+            m = re.search(r'name="eqids\[\]"[^>]*value="(\d+)"', tr)
+            if not m:
+                continue
+            rid = m.group(1)
+            txt = strip_tags(tr)
+            if ('❌' in txt or '❌' in tr) or (rid in bid):
+                ids.append(rid)
+            else:
+                keep += 1
+        ids = sorted(set(ids))
         if not tok or not ids:
-            log('拆装备：没有可拆的闲置装备')
+            log('拆装备：没有损坏的闲置装备可拆（留着 %d 件能用的当备件）' % keep)
         else:
             form = [('postoken', tok.group(1))] + [('eqids[]', i) for i in ids] + [('sell_salvage', 'on')]
             resp = _bot.req(url, method='POST', form=form)
@@ -1674,8 +1690,8 @@ def sell_junk():
             if total:
                 add_drop('cr', 'Credits', total)
                 _cycle['cr'] += total
-            log('拆装备：%d 件闲置装备 → 残骸卖店 +%s CR%s' % (
-                len(ids), total, ('，材料：' + mat_str) if mat_str else ''))
+            log('拆装备：%d 件已损坏的闲置装备 → 残骸卖店 +%s CR%s（%d 件能用的留着当备件）' % (
+                len(ids), total, ('，材料：' + mat_str) if mat_str else '', keep))
         scrap_total = _market_sell_scraps()
         if scrap_total:
             add_drop('cr', 'Credits', scrap_total)
@@ -2441,7 +2457,7 @@ td.qty{text-align:right}
         <button class="btn ghost" id="btnPush" title="立即把当前状态推送到消息">推送战报</button>
         <button class="btn ghost" id="btnRfsh" title="立刻去游戏读一次角色状态（体力/CR/经验）">刷新状态</button>
       </div>
-      <div class="swrow"><span>自动清理（拆解垃圾装备换 scrap）</span><button class="sw" id="sw-clean"><i></i></button></div>
+      <div class="swrow"><span>自动清理（拆解已损坏的闲置装备换 scrap，能用的备件留着）</span><button class="sw" id="sw-clean"><i></i></button></div>
       <div class="swrow"><span>自动维修（只修品质 ≥ 设定下限的装备，下限在「设置」页；默认 中等 Average）</span><button class="sw" id="sw-repair"><i></i></button></div>
       <div class="swrow"><span>自动加点</span><button class="sw" id="sw-attr"><i></i></button></div>
     </div>
