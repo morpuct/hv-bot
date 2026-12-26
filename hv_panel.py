@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.11'
+VERSION = '0.2.12'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1199,7 +1199,7 @@ ITEM_WEAPON_ZH = {'Shortsword': '短剑', 'Longsword': '长剑', 'Sword': '剑',
                   'Rapier': '细剑', 'Wakizashi': '胁差', 'Dagger': '匕首', 'Staff': '法杖'}
 ITEM_SUFFIX_ZH = {'Focus': '专注', 'Protection': '防护', 'Negation': '抵消', 'Warding': '守护',
                   'Dampening': '抑制', 'Thrice-blessed': '三重祝福', 'Nimble': '灵巧',
-                  'Thunder-charged': '蓄雷', 'the': '', 'of': '', 'Dexterity': '敏捷',
+                  'Thunder-charged': '蓄雷', 'Storm-charged': '蓄雷', 'the': '', 'of': '', 'Dexterity': '敏捷',
                   'Slaughter': '屠杀', 'Balance': '均衡', 'Breeze': '微风', 'Frost': '冰霜',
                   'Flame': '烈焰', 'Lightning': '闪电', 'the Thunder': '雷霆', 'the Flame': '烈焰',
                   'the Frost': '冰霜'}
