@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1155,14 +1155,14 @@ def _armor_tier(it):
 
 
 def _equip_key(slot, it):
-    """换装排序键：先把「能用」放前面（❌=broken 排最后），武器看槽位偏好再比品质；
-    防具先比 _armor_tier 档位再比品质再比流派偏好"""
+    """换装排序键：先把「能用」放前面（❌=broken 排最后）→ 品质优先（上等 > 中等，谁好用谁）
+    → 同品质才比防具档位 _armor_tier / 槽位偏好"""
     q = it.get('quality') or 0
     p = _slot_pref(slot, it.get('type') or '')
     usable = 0 if it.get('broken') else 1
     if slot in (1, 2):
-        return (usable, p, q)
-    return (usable, _armor_tier(it), q, p)
+        return (usable, q, p)
+    return (usable, q, _armor_tier(it), p)
 
 
 def _slot_items(html):
