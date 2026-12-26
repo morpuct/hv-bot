@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.6'
+VERSION = '0.2.7'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -2056,7 +2056,9 @@ def _scheduler():
     last_day = ''
     while True:
         try:
-            lt = time.localtime(time.time() + 8 * 3600)
+            # 容器 TZ=Asia/Shanghai（本地已是北京时间）——不能用 localtime+8h（会双重 +8 变成 00:01）
+            # 用 gmtime(now+8h) 显式算北京时间，不依赖容器 TZ
+            lt = time.gmtime(time.time() + 8 * 3600)
             day = time.strftime('%Y-%m-%d', lt)
             cur_min = lt.tm_hour * 60 + lt.tm_min
             tgt = _run_at_min()
