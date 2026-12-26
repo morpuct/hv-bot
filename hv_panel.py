@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.9'
+VERSION = '0.2.10'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1202,7 +1202,7 @@ def _gear_rows_for_slot(slot, items, cur=None, cond=None):
         return eq_rows, spare_rows
 
     def _sc(it):
-        return (_slot_pref(slot, it.get('type') or ''), it.get('quality') or 0)
+        return (it.get('quality') or 0, _slot_pref(slot, it.get('type') or ''))
 
     scored = sorted(items, key=_sc, reverse=True)
     best = scored[0]
@@ -1325,7 +1325,7 @@ def auto_equip():
             cands = [it for it in items if it.get('id') not in taken]
             if not cands:
                 continue
-            best = max(cands, key=lambda it: (_slot_pref(slot, it.get('type') or ''), it.get('quality') or 0))
+            best = max(cands, key=lambda it: (it.get('quality') or 0, _slot_pref(slot, it.get('type') or '')))
             taken[best.get('id')] = slot
             if best.get('id') != cur:
                 log('换装：槽位 %d -> %s' % (slot, (best.get('text') or '').strip()[:50]))
