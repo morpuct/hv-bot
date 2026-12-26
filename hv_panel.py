@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.7'
+VERSION = '0.2.8'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -167,7 +167,7 @@ _state = {
         'isekai': {'running': False, 'status': '已停止', 'round': 0, 'last': ''},
     },
     'options': {'auto_clean': True, 'headless': True, 'tower': False,
-                'headless_main': True, 'headless_isekai': False, 'auto_attr': True},
+                'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': True},
     'stats': {'stamina': None, 'level': None, 'difficulty': None, 'credits': None,
               'exp': None, 'tokens': None, 'ap': None},
     'updated': 0,
@@ -182,7 +182,30 @@ _totals = {'credits': 0, 'exp': 0, 'items': 0, 'wins': 0, 'losses': 0, 'cycles':
 _cycle = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': ''}
 
 OPTIONS = {'auto_clean': True, 'headless': True, 'tower': False,
-           'headless_main': True, 'headless_isekai': False, 'auto_attr': True}
+           'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': True}
+try:
+    for _k, _v in (CFG.get('options') or {}).items():
+        if _k in OPTIONS and isinstance(_v, bool):
+            OPTIONS[_k] = _v
+except Exception:
+    pass
+
+
+def _save_options():
+    """把开关状态写回 config.json（以前只在内存，重启会丢）"""
+    try:
+        cfg = dict(CFG)
+        cfg['options'] = dict(OPTIONS)
+        tmp = HERE / 'config.json.tmp'
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding='utf-8')
+        try:
+            os.chmod(tmp, 0o660)
+        except Exception:
+            pass
+        os.replace(tmp, HERE / 'config.json')
+        CFG['options'] = dict(OPTIONS)
+    except Exception:
+        pass
 ACCOUNTS = {}
 _cur = None
 GP_PATH = HERE / 'gp_rate.json'
@@ -799,6 +822,8 @@ def do_repair():
     """修理已装备的损坏装备。页面 eqitems 有每件所需 scrap 数、itemdata 有库存：
     只按缺口买（100 CR/个）；余额扣除保留线 cr_floor（默认 200）后不够就只修买得起的件，避免把 CR 花光"""
     try:
+        if not _state['options'].get('auto_repair', True):
+            return
         url = '/?s=Bazaar&ss=am&screen=repair&filter=equipped'
         html = _bot.req(url)
         tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
@@ -818,7 +843,18 @@ def do_repair():
                 itemdata = json.loads(m_it.group(1))
             except Exception:
                 itemdata = {}
-        ids = sorted(eqitems.keys())
+        all_ids = sorted(eqitems.keys())
+        if not all_ids:
+            return
+        # 只修品质 >= REPAIR_MIN_Q 的装备；垃圾（Crude/Fair）不修，坏了就拆/换掉
+        ids, _skip = [], []
+        for i in all_ids:
+            _t = ((eqitems.get(i) or {}).get('t') or '').strip()
+            _q = QUALITY.get(_t.split(' ')[0], 0) if _t else 0
+            (ids if _q >= REPAIR_MIN_Q else _skip).append(i)
+        if _skip:
+            log('修理：跳过 %d 件低品质不修（%s）' % (
+                len(_skip), '、'.join(((eqitems.get(i) or {}).get('t') or '?') for i in _skip)[:60]))
         if not ids:
             return
         have = {k: int((v or {}).get('c', 0) or 0) for k, v in itemdata.items()}
@@ -1576,6 +1612,7 @@ def enter_battle(list_path, html, init_id):
     return _bot.req(list_path, method='POST', form=form)
 
 
+REPAIR_MIN_Q = 3         # 只修这个品质及以上（3=Average；Crude/Fair 这类垃圾不修）
 POTION_ITEM_ID = 11195   # Health Potion（回复 100% 基础 HP）
 POTION_HP_LOW = 0.35     # HP 比例低于它自动喝
 _POTION_HINTED = [False]
@@ -2198,7 +2235,8 @@ td.qty{text-align:right}
         <button class="btn ghost" id="btnPush" title="立即把当前状态推送到消息">推送战报</button>
         <button class="btn ghost" id="btnRfsh" title="立刻去游戏读一次角色状态（体力/CR/经验）">刷新状态</button>
       </div>
-      <div class="swrow"><span>自动清理（拆解/修装）</span><button class="sw" id="sw-clean"><i></i></button></div>
+      <div class="swrow"><span>自动清理（拆解垃圾装备换 scrap）</span><button class="sw" id="sw-clean"><i></i></button></div>
+      <div class="swrow"><span>自动维修（只修品质 ≥ 平均(3) 的装备，垃圾不修）</span><button class="sw" id="sw-repair"><i></i></button></div>
       <div class="swrow"><span>自动加点</span><button class="sw" id="sw-attr"><i></i></button></div>
     </div>
   </div>
@@ -2325,7 +2363,7 @@ async function refresh(){
   if(a.gf&&a.gf.stats&&$('arena-hint')){const M={normal:1,hard:2,nightmare:3,hell:5,nintendo:10,iwbth:15,pfudor:20};const parts=Object.keys(a.gf.stats).map(k=>{const x=a.gf.stats[k];const avg=x.n?x.sum/x.n:0;return k+' 均'+Math.round(avg)+'回合×'+(M[k]||1)+'='+Math.round(avg*(M[k]||1));});if(parts.length)$('arena-hint').textContent+=' ｜ 压榨界难度评分：'+parts.join('；');}
   $('btnStart').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
-  $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);
+  $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);if($('sw-repair'))$('sw-repair').classList.toggle('on',d.options.auto_repair!==false);
   $('log').textContent=(d.logs||[]).join('\n');
   $('r-cyc').textContent=a.cycle?`胜负 ${a.cycle.wins}/${a.cycle.losses} · CR +${fmt(a.cycle.cr)} · EXP +${fmt(a.cycle.exp)} ｜ 掉落 ${a.cycle.drops||0}`:'-';
   $('r-day').textContent=a.today?`CR +${fmt(a.today.credits)} · EXP +${fmt(a.today.exp)} · 掉落 ${fmt(a.today.items)}`+(a.today.budget!=null?` · 今日可花 ${fmt(a.today.budget)}`:'') : '-';
@@ -2436,6 +2474,7 @@ $('btnStop').onclick=()=>{const a=cur();if(a)jpost('/api/stop',{acct:a.id,world:
 $('btnPush').onclick=()=>{const a=cur();if(a){jpost('/api/notify',{acct:a.id,world:'main'});$('btnPush').textContent='已排队';setTimeout(()=>$('btnPush').textContent='推送战报',1500);}};
 $('sw-clean').onclick=()=>{const b=$('sw-clean');b.classList.toggle('on');jpost('/api/options',{auto_clean:b.classList.contains('on')});};
 $('sw-attr').onclick=()=>{const b=$('sw-attr');b.classList.toggle('on');jpost('/api/options',{auto_attr:b.classList.contains('on')});};
+$('sw-repair').onclick=()=>{const b=$('sw-repair');b.classList.toggle('on');jpost('/api/options',{auto_repair:b.classList.contains('on')});};
 $('btnCsv').onclick=()=>{const a=cur();location.href='/api/drops/export'+(a?'?acct='+encodeURIComponent(a.id):'');};
 $('btnGp').onclick=()=>loadGp(true);
 $('btnDropClear').onclick=()=>{const a=cur();if(a&&confirm('清空今日数据？'))jpost('/api/drops/clear',{acct:a.id}).then(loadDrops);};
@@ -2816,7 +2855,8 @@ class H(BaseHTTPRequestHandler):
             for k, v in data.items():
                 if isinstance(v, bool):
                     OPTIONS[k] = v
-            self._json({'ok': True})
+            _save_options()
+            self._json({'ok': True, 'options': dict(OPTIONS)})
         elif self.path == '/api/notify':
             aid = data.get('acct') or (next(iter(ACCOUNTS), ''))
             if aid in ACCOUNTS:
