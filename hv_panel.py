@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.2.8'
+VERSION = '0.2.9'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1459,27 +1459,38 @@ def ensure_battle_items():
 
 
 def sell_junk():
-    """战后清理低品质装备：Salvage 成 scrap（比卖店划算，修装备要用）"""
+    """战后清理：Armory→Salvage 把「同槽有更好的」的备件拆成 scrap。
+    优先按装备快照里的「可清理」清单（与用户定下的“同槽≥2件才留好卖差”一致）；
+    没有快照时退回旧判据：只拆未穿的 Crude/Fair。正在穿着的本来就不能拆（页面不给）。"""
     try:
         url = '/?s=Bazaar&ss=am&screen=salvage&filter=equipped'
         html = _bot.req(url)
         tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-        ids = []
+        g = _state.get('gear') or {}
+        allowed = {str(r.get('id')) for r in (g.get('spare') or [])
+                   if (r.get('advice') or '').startswith('可清理')}
+        ids, names = [], []
         for row in re.findall(r'<tr[^>]*>.*?</tr>', html, re.S):
             if 'eqids[]' not in row:
                 continue
-            txt = strip_tags(row)
-            if not re.search(r'\b(Crude|Fair)\b', txt):
-                continue
             m = re.search(r'name="eqids\[\]"[^>]*value="(\d+)"', row)
-            if m:
-                ids.append(m.group(1))
+            if not m:
+                continue
+            rid = m.group(1)
+            txt = strip_tags(row)
+            if allowed:
+                if rid not in allowed:
+                    continue
+            elif not re.search(r'\b(Crude|Fair)\b', txt):
+                continue
+            ids.append(rid)
+            names.append(txt[:40])
         ids = sorted(set(ids))
         if not tok or not ids:
-            log('拆解：没有低品质装备可拆')
+            log('拆解：没有可拆的备件')
             return
         _bot.req(url, method='POST', form={'postoken': tok.group(1), 'eqids[]': ids})
-        log('拆解：%d 件低品质装备 -> scrap' % len(ids))
+        log('拆解：%d 件 -> scrap（%s）' % (len(ids), '；'.join(names)[:80]))
     except Exception as e:
         log('拆解失败: %s' % e)
 
