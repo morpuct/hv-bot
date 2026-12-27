@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.3'
+VERSION = '0.3.4'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -196,7 +196,10 @@ TOTALS_PATH = HERE / 'totals.json'
 _totals = {'credits': 0, 'exp': 0, 'items': 0, 'wins': 0, 'losses': 0, 'cycles': 0,
            'since': '', 'last_level': 0, 'last_report_day': '', 'last_dawn_day': '',
            'arena_day': ''}
-_cycle = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': ''}
+_cycle = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': '',
+          'arena_total': 0, 'arena_played': 0, 'arena_left': 0, 'arena_w': 0, 'arena_l': 0,
+          'gf_runs': 0, 'gf_wins': 0, 'gf_losses': 0, 'gf_rounds_sum': 0,
+          'gf_rounds_min': 0, 'gf_rounds_max': 0}
 
 OPTIONS = {'auto_clean': True, 'headless': True, 'tower': False,
            'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': True}
@@ -658,6 +661,21 @@ def send_report(world='main', error=None, force=False, reason=None):
         _kfmt(cr) if cr is not None else '-'))
     lines.append('本轮：胜 %d 负 %d ｜ CR +%s ｜ EXP +%s ｜ 掉落 %d 件' % (
         _cycle['wins'], _cycle['losses'], _kfmt(_cycle['cr']), _kfmt(_cycle['exp']), _cycle['drops']))
+    if _cycle.get('arena_total'):
+        lines.append('竞技场：可打 %d 场 ｜ 已打 %d ｜ 剩 %d ｜ 胜 %d 负 %d' % (
+            _cycle['arena_total'], _cycle['arena_played'], _cycle['arena_left'],
+            _cycle['arena_w'], _cycle['arena_l']))
+    else:
+        lines.append('竞技场：今日无可打 / 已打完')
+    if _cycle.get('gf_runs'):
+        _dn = max(1, _cycle.get('gf_losses') or 0)
+        _gavg = (_cycle.get('gf_rounds_sum') or 0) / _dn
+        lines.append('压榨界：%d 场（胜 %d 负 %d）｜ 平均死亡回合 %.0f（%d~%d）｜ 难度 %s' % (
+            _cycle['gf_runs'], _cycle.get('gf_wins') or 0, _cycle.get('gf_losses') or 0,
+            _gavg, _cycle.get('gf_rounds_min') or 0, _cycle.get('gf_rounds_max') or 0,
+            _state['stats'].get('difficulty') or '-'))
+    else:
+        lines.append('压榨界：本轮未打')
     lines.append('今日：CR +%s ｜ EXP +%s ｜ 掉落 %s 件' % (
         _kfmt(_drops.get('credits', 0)), _kfmt(_drops.get('exp', 0)),
         _kfmt(sum(v.get('count', 0) for v in items.values()))))
@@ -1967,8 +1985,9 @@ def run_arena(world='main'):
             log('竞技场：当前没有可打的挑战')
         return
     log('竞技场可打: %s' % ids)
+    _cycle['arena_total'] = len(ids)
     _ensure_arena_difficulty()
-    _aw = _al = 0
+    _aw = _al = _played = 0
     for aid in ids:
         if _stop.get(world):
             break
@@ -1984,9 +2003,11 @@ def run_arena(world='main'):
         log('进入竞技场 #%d' % aid)
         endhtml, logs = fight('/?s=Battle&ss=ar', battle_html, world)
         parse_results(logs)
+        _played += 1
         if _result['defeat']:
             w['arena_defeat'] = True
             _cycle['losses'] += 1
+            _cycle['arena_l'] += 1
             _al += 1
             if not w.get('arena_lowered'):
                 w['arena_lowered'] = True
@@ -1999,9 +2020,11 @@ def run_arena(world='main'):
         elif any('Victorious' in l for l in logs):
             w['arena_won'] = True
             _cycle['wins'] += 1
+            _cycle['arena_w'] += 1
             _aw += 1
         else:
             _cycle['wins'] += 1
+            _cycle['arena_w'] += 1
             _aw += 1
         for ln in logs[-6:]:
             log('  ' + ln[:90])
@@ -2010,8 +2033,11 @@ def run_arena(world='main'):
     if w.get('arena_won') and not w.get('arena_defeat'):
         maybe_raise_difficulty()
     w['status'] = '竞技场完成'
+    _cycle['arena_played'] += _played
+    _cycle['arena_left'] = max(0, len(ids) - _played)
     if _aw + _al:
-        send_event('🏟 竞技场清完：%d 胜 %d 负（今日可打 %d 场）' % (_aw, _al, len(ids)))
+        send_event('🏟 竞技场：今日可打 %d 场，已打 %d（胜 %d 负 %d），剩 %d 场' % (
+            len(ids), _played, _aw, _al, _cycle['arena_left']))
 
 
 def run_grindfest(world='main'):
@@ -2037,10 +2063,17 @@ def run_grindfest(world='main'):
         parse_results(logs)
         for ln in logs[-6:]:
             log('  ' + ln[:90])
+        _cycle['gf_runs'] += 1
         if _result['defeat']:
             w['grind_defeat'] = True
             _cycle['losses'] += 1
+            _cycle['gf_losses'] += 1
             rndn = w.get('round') or 0
+            _cycle['gf_rounds_sum'] += rndn
+            if rndn and (not _cycle['gf_rounds_min'] or rndn < _cycle['gf_rounds_min']):
+                _cycle['gf_rounds_min'] = rndn
+            if rndn > _cycle['gf_rounds_max']:
+                _cycle['gf_rounds_max'] = rndn
             _record_grind_diff(rndn)
             _curd = _diff_num_of_name((_state['stats'].get('difficulty') or ''))
             _avg = _grind_avg(_curd) if _curd else None
@@ -2057,6 +2090,7 @@ def run_grindfest(world='main'):
                 w['short_deaths'] = 0
         else:
             _cycle['wins'] += 1
+            _cycle['gf_wins'] += 1
             w['short_deaths'] = 0
     w['status'] = '压榨界完成'
 
