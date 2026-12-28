@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.7'
+VERSION = '0.3.8'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1104,38 +1104,18 @@ def _ensure_arena_difficulty():
 
 
 def _ensure_grind_difficulty():
-    """压榨界开打前切到「压榨界最优档」：评分 = 平均死亡回合 × EXP倍率；没测过的档先各试一次"""
+    """压榨界开打前把难度切到「本等级可选最高档」。
+    用户口径：高难度每回合 EXP 倍率高（Nintendo ×10），Grindfest 又必死，回合少=省体力 → 直接拉满。"""
     try:
         html = _bot.req('/?s=Character&ss=se')
         avail = _avail_difficulties(html)
         cur = get_difficulty()
         if not avail:
             return
-        gs = _totals.get('gf_stats') or {}
-        scored = []
-        untested = []
-        for num in avail:
-            nm = DIFF_NAMES.get(num, '')
-            st = gs.get(nm) or {}
-            if st.get('n'):
-                scored.append((num, (st.get('sum') or 0) / st['n'] * DIFF_MULT.get(nm, 1)))
-            else:
-                untested.append(num)
-        target = None
-        if scored:
-            best_num, best_sc = max(scored, key=lambda x: x[1])
-            higher = [u for u in untested if DIFF_MULT.get(DIFF_NAMES.get(u, ''), 1) > DIFF_MULT.get(DIFF_NAMES.get(best_num, ''), 1)]
-            if higher:
-                target = min(higher)
-                log('压榨界难度探索：试 %s（当前最优 %s 评分 %.0f = %.0f回合×%d）' % (
-                    DIFF_NAMES.get(target), DIFF_NAMES.get(best_num), best_sc,
-                    best_sc / max(1, DIFF_MULT.get(DIFF_NAMES.get(best_num, ''), 1)), DIFF_MULT.get(DIFF_NAMES.get(best_num, ''), 1)))
-            else:
-                target = best_num
-        elif untested:
-            target = min(untested)
-        if target and cur and target != cur:
-            set_difficulty(target)
+        top = max(avail)
+        if cur != top:
+            set_difficulty(top)
+            log('压榨界难度：切到本等级最高档 %s（difflevel=%d）' % (DIFF_NAMES.get(top, top), top))
     except Exception as e:
         log('切压榨界难度失败: %s' % str(e)[:80])
 
@@ -2043,8 +2023,10 @@ def run_grindfest(world='main'):
         else:
             battle_html = enter_battle('/?s=Battle&ss=gr', page_html, 1)
             log('进入压榨界')
+        _exp0 = _cycle['exp']
         endhtml, logs = fight('/?s=Battle&ss=gr', battle_html, world)
         parse_results(logs)
+        _dexp = _cycle['exp'] - _exp0
         for ln in logs[-6:]:
             log('  ' + ln[:90])
         _cycle['gf_runs'] += 1
@@ -2061,8 +2043,8 @@ def run_grindfest(world='main'):
             _record_grind_diff(rndn)
             _curd = _diff_num_of_name((_state['stats'].get('difficulty') or ''))
             _avg = _grind_avg(_curd) if _curd else None
-            log('压榨界失败（Grindfest 1000 回合、必以倒下收尾，正常；死亡回合 %d，难度 %s 平均 %.0f）' % (
-                rndn, (_state['stats'].get('difficulty') or '?'), _avg or 0))
+            log('压榨界失败（Grindfest 1000 回合、必以倒下收尾，正常；死亡回合 %d，难度 %s 平均 %.0f，EXP +%d）' % (
+                rndn, (_state['stats'].get('difficulty') or '?'), _avg or 0, _dexp))
             if rndn and _avg and rndn < _avg * 0.6:
                 w['short_deaths'] = (w.get('short_deaths') or 0) + 1
                 if w['short_deaths'] >= 2:
