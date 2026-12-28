@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.8'
+VERSION = '0.3.9'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -1973,14 +1973,7 @@ def run_arena(world='main'):
             _cycle['losses'] += 1
             _cycle['arena_l'] += 1
             _al += 1
-            if not w.get('arena_lowered'):
-                w['arena_lowered'] = True
-                if maybe_lower_difficulty():
-                    log('竞技场失败 → 降一档，继续打剩下的挑战')
-                else:
-                    log('竞技场失败 → 已是最低档，继续打剩下的挑战')
-            else:
-                log('竞技场失败 → 今日已降过档，继续打剩下的挑战')
+            log('竞技场失败（继续打剩下的挑战；全输才降档）')
         elif any('Victorious' in l for l in logs):
             w['arena_won'] = True
             _cycle['wins'] += 1
@@ -1993,9 +1986,16 @@ def run_arena(world='main'):
         for ln in logs[-6:]:
             log('  ' + ln[:90])
         w['round'] = 0
-    # 全部挑战都赢（没输过）→ 明天升一档
-    if w.get('arena_won') and not w.get('arena_defeat'):
+    # 档位规则：全部打完且全胜 → 明天升一档；当天一场没赢（全输）→ 降一档；有胜有负 → 不动
+    if _played and _played == len(ids) and _aw == _played and not _al:
         maybe_raise_difficulty()
+    elif _al and not _aw:
+        if maybe_lower_difficulty():
+            log('竞技场今天全输 → 降一档')
+        else:
+            log('竞技场今天全输 → 已是最低档')
+    elif _al and _aw:
+        log('竞技场有胜有负（%d 胜 %d 负）→ 档位不动' % (_aw, _al))
     w['status'] = '竞技场完成'
     _cycle['arena_played'] += _played
     _cycle['arena_left'] = max(0, len(ids) - _played)
@@ -2087,7 +2087,6 @@ def _cycle_pass(world='main'):
             log('  ' + ln[:90])
         if _result['defeat']:
             _cycle['losses'] += 1
-            maybe_lower_difficulty()
         else:
             _cycle['wins'] += 1
         try:
