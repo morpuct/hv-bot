@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.5'
+VERSION = '0.3.6'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -914,45 +914,28 @@ def do_repair():
                     agg[k] = agg.get(k, 0) + int(v)
             return agg
 
-        def _cost_of(sub):
-            agg = _need_of(sub)
-            return sum(max(0, v - have.get(k, 0)) * 100 for k, v in agg.items())
-
-        cr = _state['stats'].get('credits') or 0
-        budget = _spend_budget()
-        sel = ids
-        if _cost_of(sel) > budget:
-            keep = []
-            for i in sel:
-                if _cost_of(keep + [i]) <= budget:
-                    keep.append(i)
-            if not keep:
-                log('修理：缺料且今日可花额度 %d 不够（今日已赚 %d / 已花 %d；余额 %d，保留线 %d），跳过修理' % (
-                    budget, _drops.get('credits', 0) or 0,
-                    (_totals.get('day_spent', 0) if _totals.get('day_spent_date') == time.strftime('%Y-%m-%d') else 0),
-                    cr, _cr_floor()))
-                return
-            log('修理：今日可花 %d 有限，只修 %d/%d 件' % (budget, len(keep), len(ids)))
-            sel = keep
-        agg = _need_of(sel)
-        deficit = {k: agg[k] - have.get(k, 0) for k in agg if agg[k] > have.get(k, 0)}
-        if deficit:
-            for k, n in deficit.items():
-                buy_item(int(k), n)
-            log('修理：按缺口买 %s（%d CR）' % (
-                '、'.join('%s×%d' % (SCRAP_NAMES.get(int(k), k), n) for k, n in deficit.items()),
-                sum(deficit.values()) * 100))
-            time.sleep(0.5)
-            html = _bot.req(url)
-            tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-            if not tok:
-                return
+        # 只用库存材料修，绝不花钱买：按品质高→低挑出「现有材料够修」的那几件
+        order = sorted(ids, key=lambda i: (-QUALITY.get((((eqitems.get(i) or {}).get('t') or '?').split(' ')[0]), 0), i))
+        left = dict(have)
+        sel = []
+        for i in order:
+            need = (((eqitems.get(i) or {}).get('m')) or {})
+            if all(int(n) <= left.get(k, 0) for k, n in need.items()):
+                sel.append(i)
+                for k, n in need.items():
+                    left[k] = left.get(k, 0) - int(n)
+        if not sel:
+            miss = _need_of(ids)
+            lack = '、'.join('%s×%d' % (SCRAP_NAMES.get(int(k), k), v - have.get(k, 0))
+                             for k, v in miss.items() if v > have.get(k, 0))
+            log('修理：库存材料不够（缺 %s），不买材料，跳过' % (lack or '?'))
+            return
         resp = _bot.req(url, method='POST',
                         form={'postoken': tok.group(1), 'replace_charms': 'on', 'eqids[]': sel})
         if 'enough materials' in text_of(resp).lower():
-            log('修理：材料仍不足（购买的 scrap 可能没到）')
+            log('修理：材料仍不足（库存不够），本次没修成')
         else:
-            log('修理：修好 %d 件' % len(sel))
+            log('修理：用库存材料修好 %d 件（不买材料）' % len(sel))
     except Exception as e:
         log('修理失败: %s' % e)
 
