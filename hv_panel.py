@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.6'
+VERSION = '0.3.7'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -2108,6 +2108,10 @@ def _cycle_pass(world='main'):
             maybe_lower_difficulty()
         else:
             _cycle['wins'] += 1
+        try:
+            _sync_stats(fetch_status())
+        except Exception:
+            pass
         do_repair()
         auto_equip()
         w['status'] = '已停止'
@@ -2269,6 +2273,10 @@ def run_cycle(world='main'):
                 send_report(world, reason='运行结束')
             except Exception:
                 pass
+        try:
+            _sync_stats(fetch_status())
+        except Exception:
+            pass
         w['running'] = False
         _state['updated'] = int(time.time())
 
@@ -2286,6 +2294,8 @@ def _worker():
         except Exception as e:
             log('自动登录失败: %s' % e)
     last = time.time()
+    if any((a['state'].get('stats') or {}).get('stamina') is None for a in ACCOUNTS.values()):
+        last = 0  # 启动时若正好在战斗中没读到数值，下一拍立刻重试
     rr = 0
     while True:
         try:
