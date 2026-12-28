@@ -21,7 +21,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.4'
+VERSION = '0.3.5'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -196,10 +196,11 @@ TOTALS_PATH = HERE / 'totals.json'
 _totals = {'credits': 0, 'exp': 0, 'items': 0, 'wins': 0, 'losses': 0, 'cycles': 0,
            'since': '', 'last_level': 0, 'last_report_day': '', 'last_dawn_day': '',
            'arena_day': ''}
-_cycle = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': '',
-          'arena_total': 0, 'arena_played': 0, 'arena_left': 0, 'arena_w': 0, 'arena_l': 0,
-          'gf_runs': 0, 'gf_wins': 0, 'gf_losses': 0, 'gf_rounds_sum': 0,
-          'gf_rounds_min': 0, 'gf_rounds_max': 0}
+_CYCLE_DEFAULTS = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': '',
+                   'arena_total': 0, 'arena_played': 0, 'arena_left': 0, 'arena_w': 0, 'arena_l': 0,
+                   'gf_runs': 0, 'gf_wins': 0, 'gf_losses': 0, 'gf_rounds_sum': 0,
+                   'gf_rounds_min': 0, 'gf_rounds_max': 0}
+_cycle = dict(_CYCLE_DEFAULTS)
 
 OPTIONS = {'auto_clean': True, 'headless': True, 'tower': False,
            'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': True}
@@ -280,7 +281,7 @@ def _new_acct_runtime(aid, name, cookie, enabled=True):
         totals['since'] = time.strftime('%Y-%m-%d')
     return {'id': aid, 'name': name, 'cookie': cookie, 'enabled': enabled, 'state': _new_acct_state(),
             'drops': drops, 'totals': totals,
-            'cycle': {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff': ''},
+            'cycle': dict(_CYCLE_DEFAULTS),
             'stop': {'main': False, 'isekai': False},
             'bot': Bot(cookie), 'drops_path': dpath, 'totals_path': tpath}
 
@@ -663,8 +664,8 @@ def send_report(world='main', error=None, force=False, reason=None):
         _cycle['wins'], _cycle['losses'], _kfmt(_cycle['cr']), _kfmt(_cycle['exp']), _cycle['drops']))
     if _cycle.get('arena_total'):
         lines.append('竞技场：可打 %d 场 ｜ 已打 %d ｜ 剩 %d ｜ 胜 %d 负 %d' % (
-            _cycle['arena_total'], _cycle['arena_played'], _cycle['arena_left'],
-            _cycle['arena_w'], _cycle['arena_l']))
+            _cycle.get('arena_total') or 0, _cycle.get('arena_played') or 0,
+            _cycle.get('arena_left') or 0, _cycle.get('arena_w') or 0, _cycle.get('arena_l') or 0))
     else:
         lines.append('竞技场：今日无可打 / 已打完')
     if _cycle.get('gf_runs'):
@@ -2103,8 +2104,11 @@ def _cycle_pass(world='main'):
     w['arena_defeat'] = False
     w['arena_lowered'] = False
     w['grind_defeat'] = False
-    for _k in _cycle:
-        _cycle[_k] = 0 if isinstance(_cycle[_k], int) else ''
+    for _k, _v in _CYCLE_DEFAULTS.items():
+        _cycle[_k] = 0 if isinstance(_v, int) else ''
+    for _k in list(_cycle):
+        if _k not in _CYCLE_DEFAULTS:
+            _cycle.pop(_k, None)
     _bot.ensure()
     trigger_dawn()
     st = fetch_status()
@@ -2271,7 +2275,10 @@ def run_cycle(world='main'):
     except Exception as e:
         w['status'] = '出错: %s' % str(e)[:60]
         log('异常: %s' % e)
-        send_report(world, error=str(e)[:120], reason='异常')
+        try:
+            send_report(world, error=str(e)[:120], reason='异常')
+        except Exception as e2:
+            log('异常战报推送失败: %s' % str(e2)[:80])
         reported = True
     finally:
         if not reported:
