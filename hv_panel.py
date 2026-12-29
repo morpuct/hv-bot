@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -21,7 +22,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.3.9'
+VERSION = '0.4.0'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -45,18 +46,13 @@ def _arena_of(level):
             'min': MIN_STAMINA, 'floor': MIN_STAMINA + need}
 
 
+DAWN_HOLD_MIN = 120
+
+
 def _grind_floor():
-    """压榨界下限：
-    - 今天竞技场还没打：min_stamina + 竞技场保底（保证今天能打完）
-    - 今天竞技场已打完：min_stamina 起；越接近 08:00 Dawn 越抬高（按 1 点/小时回复倒推），
-      保证明天 08:00 开打竞技场时体力 ≥ min_stamina + 保底"""
-    lv = (_state.get('stats') or {}).get('level') or 0
-    need = _arena_of(lv)['need'] if lv else 0
-    today = time.strftime('%Y-%m-%d', time.gmtime())
-    if _totals.get('arena_day') != today:
-        return MIN_STAMINA + need
-    hours = _minutes_to_dawn() / 60.0
-    return max(MIN_STAMINA, int(math.ceil(MIN_STAMINA + need - hours)))
+    """压榨界始终预留竞技场的体力。"""
+    level = (_state.get('stats') or {}).get('level')
+    return MIN_STAMINA + (arena_need(level)[2] if level else 0)
 
 
 DAWN_HOLD_MIN = 120   # 旧固定 hold（0.0.11 起已由动态下限取代，仅保留常量）
@@ -184,7 +180,8 @@ _state = {
         'isekai': {'running': False, 'status': '已停止', 'round': 0, 'last': ''},
     },
     'options': {'auto_clean': True, 'headless': True, 'tower': False,
-                'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': True},
+                'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': False,
+                'sell_all_spare': False, 'repair_buy_extra': False},
     'stats': {'stamina': None, 'level': None, 'difficulty': None, 'credits': None,
               'exp': None, 'tokens': None, 'ap': None},
     'updated': 0,
@@ -203,7 +200,8 @@ _CYCLE_DEFAULTS = {'cr': 0, 'exp': 0, 'drops': 0, 'wins': 0, 'losses': 0, 'diff'
 _cycle = dict(_CYCLE_DEFAULTS)
 
 OPTIONS = {'auto_clean': True, 'headless': True, 'tower': False,
-           'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': True}
+           'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': False,
+                'sell_all_spare': False, 'repair_buy_extra': False}
 try:
     for _k, _v in (CFG.get('options') or {}).items():
         if _k in OPTIONS and isinstance(_v, bool):
@@ -803,32 +801,42 @@ def extract_num(html, elem_id):
     return int(mm.group(1).replace(',', '')) if mm else None
 
 
+ATTR_ORDER = ('str', 'end', 'dex', 'agi', 'wis', 'int')
+ATTR_ZH = {'str':'力量', 'end':'耐力', 'dex':'灵巧', 'agi':'敏捷', 'wis':'智慧', 'int':'智力'}
+
+
 def do_attr():
-    """有可用经验就加属性点（每次提交 1 点，优先 str/end/dex/agi）"""
+    """一次只加一点；以新的经验余额确认本次提交，再从力量开始选。"""
+    if not _state['options'].get('auto_attr'):
+        return
+    url = '/?s=Character&ss=ch'
+    count = dict.fromkeys(ATTR_ORDER, 0)
     try:
-        order = ['str', 'end', 'dex', 'agi', 'wis', 'int']
-        added = 0
+        page = _bot.req(url)
         for _ in range(40):
-            html = _bot.req('/?s=Character&ss=ch')
-            rem = extract_num(html, 'remaining_exp')
-            costs = {a: extract_num(html, a + '_left') for a in ATTRS}
-            costs = {a: c for a, c in costs.items() if c}
-            if not rem or not costs:
+            if not _state['options'].get('auto_attr') or _stopping():
                 break
-            pick = next((a for a in order if a in costs and rem >= costs[a]), None)
+            left = extract_num(page, 'remaining_exp')
+            if not left:
+                break
+            costs = {a:extract_num(page, a + '_left') for a in ATTR_ORDER}
+            pick = next((a for a in ATTR_ORDER if costs[a] and costs[a] <= left), None)
             if not pick:
                 break
-            form = {'attr_apply': '1'}
-            for a in ATTRS:
-                form[a + '_delta'] = '1' if a == pick else '0'
-            _bot.req('/?s=Character&ss=ch', method='POST', form=form)
-            added += 1
-        if added:
-            log('加点完成：%d 点' % added)
-        else:
-            log('加点：经验不足或已到上限')
+            form = {'attr_apply': '1', **{a + '_delta': str(int(a == pick)) for a in ATTRS}}
+            _bot.req(url, method='POST', form=form)
+            page = _bot.req(url)
+            after = extract_num(page, 'remaining_exp')
+            if after is None or after >= left:
+                log('加点未获经验余额确认，停止本次加点：' + ATTR_ZH[pick])
+                break
+            count[pick] += 1
+            _state['stats']['exp'] = after
     except Exception as e:
-        log('加点失败: %s' % e)
+        log('加点失败：%s' % str(e)[:90])
+    if any(count.values()):
+        details = '、'.join('%s +%d' % (ATTR_ZH[a], n) for a, n in count.items() if n)
+        log('加点完成：%d 点（%s）' % (sum(count.values()), details))
 
 
 SCRAP_IDS = {'Leather Armor': 60052, 'Plate Armor': 60053, 'Chain Armor': 60053,
@@ -854,90 +862,76 @@ def buy_item(item_id, count, flt='ma'):
         return False
 
 
+def _repair_page(url, targets):
+    html = _bot.req(url)
+    key, ids = _armory_selection(html)
+    def table(name):
+        entry = re.search(r'\b' + name + r'\s*=\s*(\{.*?\})\s*;', html, re.S)
+        return json.loads(entry[1]) if entry else {}
+    eq = table('eqitems')
+    have = {k:int(v.get('c') or 0) for k,v in table('itemdata').items()}
+    cost = {}
+    for i in sorted(ids & targets):
+        mats = (eq.get(i) or {}).get('m')
+        if isinstance(mats, dict) and mats and all(int(n) > 0 for n in mats.values()):
+            cost[i] = {k:int(n) for k,n in mats.items()}
+    return key, cost, have
+
+
 def do_repair():
-    """修理已装备的损坏装备。页面 eqitems 有每件所需 scrap 数、itemdata 有库存：
-    只按缺口买（100 CR/个）；余额扣除保留线 cr_floor（默认 200）后不够就只修买得起的件，避免把 CR 花光"""
+    """仅修身上完全损坏的主副手、重甲。默认关；买料另需独立授权。"""
+    opts = _state['options']
+    if not opts.get('auto_repair') or _stopping():
+        return
     try:
-        if not _state['options'].get('auto_repair', True):
+        targets = set()
+        for slot in (1,2,11,12,13,14,15):
+            if _stopping():
+                return
+            items, cur, _ = _slot_items(_bot.req('/?s=Character&ss=eq&equip_slot=%s' % slot))
+            it = next((x for x in items if x['id'] == cur and x.get('broken')), None)
+            if it and (slot in (1,2) or _heavy(it)):
+                targets.add(cur)
+        if not targets:
             return
         url = '/?s=Bazaar&ss=am&screen=repair&filter=equipped'
-        html = _bot.req(url)
-        tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-        if not tok:
+        key, cost, have = _repair_page(url, targets)
+        if not key or not cost or not have:
+            log('修理：材料或可修清单不明，跳过')
             return
-        eqitems = {}
-        m_eq = re.search(r'eqitems\s*=\s*(\{.*?\});', html, re.S)
-        if m_eq:
-            try:
-                eqitems = json.loads(m_eq.group(1))
-            except Exception:
-                eqitems = {}
-        itemdata = {}
-        m_it = re.search(r'itemdata\s*=\s*(\{.*?\});', html, re.S)
-        if m_it:
-            try:
-                itemdata = json.loads(m_it.group(1))
-            except Exception:
-                itemdata = {}
-        all_ids = sorted(eqitems.keys())
-        if not all_ids:
+        missing = {}
+        for mats in cost.values():
+            for k,n in mats.items():
+                missing[k] = missing.get(k, -have.get(k, 0)) + n
+        orders = {k:n+5 for k,n in missing.items() if n > 0}
+        if (orders and opts.get('repair_buy_extra') is True and not _state.get('repair_ordered')
+                and all(k in have and int(k) in SCRAP_NAMES for k in orders)
+                and sum(orders.values()) * 100 <= _spend_budget()):
+            # 库存不足时每轮至多提交一批；沿用每个废料 100 CR 的预算估算。
+            _state['repair_ordered'] = True
+            for k,n in orders.items():
+                if _stopping() or not opts.get('auto_repair') or not opts.get('repair_buy_extra'):
+                    return
+                if not buy_item(int(k),n):
+                    break
+            _sync_stats(fetch_status())
+            key, cost, have = _repair_page(url, targets)
+        selected = []
+        for i,mats in cost.items():
+            if all(n <= have.get(k,0) for k,n in mats.items()):
+                selected.append(i)
+                for k,n in mats.items():
+                    have[k] -= n
+        if not selected:
+            log('维修材料不足，跳过')
             return
-        # 只修品质 >= repair_min_q 的装备；可选只修稀有档（Phase/Shade/Power）
-        rq = _repair_min_q()
-        ro = _repair_rare_only()
-        ids, _skip, _skipr = [], [], []
-        for i in all_ids:
-            _t = ((eqitems.get(i) or {}).get('t') or '').strip()
-            _q = QUALITY.get(_t.split(' ')[0], 0) if _t else 0
-            if _q < rq:
-                _skip.append(i)
-                continue
-            if ro and not any(w in RARE_ARMOR_TIERS for w in _t.lower().split()):
-                _skipr.append(i)
-                continue
-            ids.append(i)
-        if _skip:
-            log('修理：跳过 %d 件品质低于「%s」不修（%s）' % (
-                len(_skip), QUALITY_ZH.get(rq, rq),
-                '、'.join(((eqitems.get(i) or {}).get('t') or '?') for i in _skip)[:60]))
-        if _skipr:
-            log('修理：跳过 %d 件非稀有档不修（%s）' % (
-                len(_skipr), '、'.join(((eqitems.get(i) or {}).get('t') or '?') for i in _skipr)[:60]))
-        if not ids:
+        if not key or _stopping() or not opts.get('auto_repair'):
             return
-        have = {k: int((v or {}).get('c', 0) or 0) for k, v in itemdata.items()}
-
-        def _need_of(sub):
-            agg = {}
-            for i in sub:
-                for k, v in (((eqitems.get(i) or {}).get('m')) or {}).items():
-                    agg[k] = agg.get(k, 0) + int(v)
-            return agg
-
-        # 只用库存材料修，绝不花钱买：按品质高→低挑出「现有材料够修」的那几件
-        order = sorted(ids, key=lambda i: (-QUALITY.get((((eqitems.get(i) or {}).get('t') or '?').split(' ')[0]), 0), i))
-        left = dict(have)
-        sel = []
-        for i in order:
-            need = (((eqitems.get(i) or {}).get('m')) or {})
-            if all(int(n) <= left.get(k, 0) for k, n in need.items()):
-                sel.append(i)
-                for k, n in need.items():
-                    left[k] = left.get(k, 0) - int(n)
-        if not sel:
-            miss = _need_of(ids)
-            lack = '、'.join('%s×%d' % (SCRAP_NAMES.get(int(k), k), v - have.get(k, 0))
-                             for k, v in miss.items() if v > have.get(k, 0))
-            log('修理：库存材料不够（缺 %s），不买材料，跳过' % (lack or '?'))
-            return
-        resp = _bot.req(url, method='POST',
-                        form={'postoken': tok.group(1), 'replace_charms': 'on', 'eqids[]': sel})
-        if 'enough materials' in text_of(resp).lower():
-            log('修理：材料仍不足（库存不够），本次没修成')
-        else:
-            log('修理：用库存材料修好 %d 件（不买材料）' % len(sel))
+        _bot.req(url, method='POST', form={'postoken':key, 'replace_charms':'on', 'eqids[]':selected})
+        _state.pop('gear', None)
+        log('已提交维修：%d 件损坏的主副手或重甲' % len(selected))
     except Exception as e:
-        log('修理失败: %s' % e)
+        log('修理失败：%s' % str(e)[:80])
 
 DIFF_NAMES = {1: 'normal', 2: 'hard', 3: 'nightmare', 4: 'hell', 5: 'nintendo', 6: 'iwbth', 7: 'pfudor'}
 QUALITY = {'Crude': 1, 'Fair': 2, 'Average': 3, 'Superior': 4, 'Exquisite': 5,
@@ -988,40 +982,76 @@ def _form_pairs(html):
 _low_warn = {'level': None}
 
 
+class _Fields(HTMLParser):
+    """只收集页面实际启用的表单控件，忽略属性顺序。"""
+    def __init__(self, html):
+        super().__init__()
+        self.inputs = []
+        self.disabled = []
+        self.feed(html or '')
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ('input', 'fieldset'):
+            return
+        d = dict(attrs)
+        blocked = 'disabled' in d or str(d.get('aria-disabled')).lower() == 'true'
+        if tag == 'fieldset':
+            self.disabled.append(blocked)
+        elif not blocked and not any(self.disabled):
+            self.inputs.append(d)
+
+    def handle_endtag(self, tag):
+        if tag == 'fieldset' and self.disabled:
+            self.disabled.pop()
+
+
+def _diff_fields(html):
+    for item in _Fields(html).inputs:
+        value = item.get('value') or ''
+        if item.get('name') == 'difflevel' and value in {str(n) for n in DIFF_NAMES}:
+            yield int(value), 'checked' in item
+
+
 def _avail_difficulties(html):
-    return sorted({int(v) for v in re.findall(r'name="difflevel"\s+value="(\d+)"', html or '')})
+    return sorted({n for n, _ in _diff_fields(html)})
 
 
-def get_difficulty():
-    """返回当前难度数字（1..7），从设置页 difflevel 单选读"""
-    html = _bot.req('/?s=Character&ss=se')
-    m = re.search(r'<input[^>]*name="difflevel"[^>]*value="(\d+)"[^>]*checked', html)
-    if m:
-        return int(m.group(1))
-    t = text_of(html)
-    mm = re.search(r'(normal|hard|nightmare|hell|nintendo|iwbth|pfudor)\s+lv\.', t, re.I)
-    if mm:
-        for k, v in DIFF_NAMES.items():
-            if v == mm.group(1).lower():
-                return k
+def get_difficulty(html=None):
+    if html is None:
+        html = _bot.req('/?s=Character&ss=se')
+    checked = [n for n, active in _diff_fields(html) if active]
+    if len(checked) == 1:
+        return checked[0]
+    if not checked:
+        m = re.search(r'(normal|hard|nightmare|hell|nintendo|iwbth|pfudor)\s+lv\.', text_of(html or ''), re.I)
+        if m:
+            return _diff_num_of_name(m[1])
     return None
 
 
 def set_difficulty(n):
     url = '/?s=Character&ss=se'
     html = _bot.req(url)
+    if n not in _avail_difficulties(html):
+        raise RuntimeError('目标难度不可选')
     pairs = [(k, v) for k, v in _form_pairs(html) if k != 'difflevel']
     pairs.append(('difflevel', str(n)))
     _bot.req(url, method='POST', form=pairs)
+    confirmed = _bot.req(url)
+    choices = _avail_difficulties(confirmed)
+    if n not in choices or get_difficulty(confirmed) != n:
+        raise RuntimeError('难度修改未获确认')
     _state['stats']['difficulty'] = DIFF_NAMES.get(n, n)
     log('难度切换到 %s（difflevel=%s）' % (DIFF_NAMES.get(n, n), n))
+    return max(choices)
 
 
 def maybe_raise_difficulty():
     """打赢一整场战斗就把难度往上一档（封顶为本等级可选的最高档）"""
     try:
         html = _bot.req('/?s=Character&ss=se')
-        cur = get_difficulty()
+        cur = get_difficulty(html)
         avail = _avail_difficulties(html)
         if cur is None or not avail:
             return
@@ -1040,7 +1070,7 @@ def maybe_lower_difficulty():
     """打输了就降一档，避免一直耗在打不过的难度上；返回是否真的降了"""
     try:
         html = _bot.req('/?s=Character&ss=se')
-        cur = get_difficulty()
+        cur = get_difficulty(html)
         avail = _avail_difficulties(html)
         if cur is None or not avail:
             return False
@@ -1078,7 +1108,7 @@ def _grind_avg(diff_num):
 
 
 def _record_grind_diff(rounds):
-    """记一场压榨界的 (难度, 死亡回合)，用于 回合×EXP倍率 评分"""
+    """仅记录历史表现，不用于选择难度"""
     nm = (_state['stats'].get('difficulty') or '').lower()
     if nm not in DIFF_MULT or not rounds:
         return
@@ -1093,31 +1123,29 @@ def _record_grind_diff(rounds):
 
 
 def _ensure_arena_difficulty():
-    """竞技场开打前切回「竞技场档」（能打赢的那档，由竞技场胜负维护）"""
-    try:
-        ad = _totals.get('arena_diff')
-        cur = get_difficulty()
-        if ad and cur and cur != ad:
-            set_difficulty(ad)
-    except Exception as e:
-        log('切竞技场难度失败: %s' % str(e)[:80])
+    current = get_difficulty()
+    if not current:
+        raise RuntimeError('未读到当前难度，未进竞技场')
+    remembered = int(_totals.get('arena_diff') or current)
+    if current != remembered:
+        set_difficulty(remembered)
+    if not _totals.get('arena_diff'):
+        _totals['arena_diff'] = remembered
+        save_totals()
 
 
 def _ensure_grind_difficulty():
-    """压榨界开打前把难度切到「本等级可选最高档」。
-    用户口径：高难度每回合 EXP 倍率高（Nintendo ×10），Grindfest 又必死，回合少=省体力 → 直接拉满。"""
-    try:
-        html = _bot.req('/?s=Character&ss=se')
-        avail = _avail_difficulties(html)
-        cur = get_difficulty()
-        if not avail:
-            return
-        top = max(avail)
-        if cur != top:
-            set_difficulty(top)
-            log('压榨界难度：切到本等级最高档 %s（difflevel=%d）' % (DIFF_NAMES.get(top, top), top))
-    except Exception as e:
-        log('切压榨界难度失败: %s' % str(e)[:80])
+    """只允许在本次开战时确认的最高可用难度进入压榨界。"""
+    html = _bot.req('/?s=Character&ss=se')
+    avail = _avail_difficulties(html)
+    if not avail:
+        raise RuntimeError('无法确认压榨界最高难度，未开战')
+    top = max(avail)
+    if get_difficulty(html) != top:
+        if set_difficulty(top) != top:
+            raise RuntimeError('可选档位发生变化，未以旧难度开战')
+        log('压榨界：已确认最高可用档 %s' % DIFF_NAMES[top])
+    return top
 
 
 ARMOR_SLOTS = {11: 'body', 12: 'legs', 13: 'helmet', 14: 'hands', 15: 'feet'}
@@ -1166,14 +1194,32 @@ def _armor_tier(it):
 
 
 def _equip_key(slot, it):
-    """换装排序键：先把「能用」放前面（❌=broken 排最后）→ 品质优先（上等 > 中等，谁好用谁）
-    → 同品质才比防具档位 _armor_tier / 槽位偏好"""
-    q = it.get('quality') or 0
-    p = _slot_pref(slot, it.get('type') or '')
-    usable = 0 if it.get('broken') else 1
+    usable = int(not it.get('broken'))
+    quality = it.get('quality') or 0
+    pref = _slot_pref(slot, it.get('type') or '')
     if slot in (1, 2):
-        return (usable, q, p)
-    return (usable, q, _armor_tier(it), p)
+        return usable, pref, quality
+    return usable, _armor_tier(it), quality, pref
+
+
+def _heavy(it):
+    return any(k in (it.get('type') or '').lower() for k in HEAVY_ARMOR)
+
+
+def _pick_gear(slot, items, cur, taken=()):
+    current = next((x for x in items if x['id'] == cur), None)
+    lock = slot >= 11 and current and _heavy(current)
+    def allowed(x):
+        if x.get('broken') or x['id'] in taken:
+            return False
+        label = ((x.get('type') or '') + ' ' + (x.get('text') or '')).lower()
+        if slot == 1:
+            return 'rapier' in label or '西洋剑' in label
+        if slot == 2:
+            return 'shield' in label or 'buckler' in label or '盾牌' in label
+        return not lock or _heavy(x)
+    return max((x for x in items if allowed(x)), default=None,
+               key=lambda x: (_equip_key(slot, x), x['id'] == cur))
 
 
 def _slot_items(html):
@@ -1199,6 +1245,10 @@ def _slot_items(html):
     cur = mcur.group(1) if mcur else None
     mcond = re.search(r'Condition:\s*(\d+)%', html)
     cond = int(mcond.group(1)) if mcond else None
+    if cur and cond == 0:
+        for it in items:
+            if it['id'] == cur:
+                it['broken'] = True
     return items, cur, cond
 
 
@@ -1326,35 +1376,20 @@ def _gear_row(slot, it, cond):
 
 
 def _gear_rows_for_slot(slot, items, cur=None, cond=None):
-    """同槽位内比较：保留好的那件；同槽 ≥2 件才把差的列为可清理（只有一件就别卖）"""
-    eq_rows, spare_rows = [], []
-    if not items:
-        return eq_rows, spare_rows
-
-    def _sc(it):
-        return _equip_key(slot, it)
-
-    scored = sorted(items, key=_sc, reverse=True)
-    best = scored[0]
-    curit = next((it for it in items if it['id'] == cur), None)
-    if curit:
-        r = _gear_row(slot, curit, cond)
-        r['advice'] = '保留（同槽最好的一件）' if curit['id'] == best['id'] else '建议换装（同槽有更好的）'
-        eq_rows.append(r)
-    for it in scored:
-        if curit and it['id'] == cur:
-            continue
-        r = _gear_row(slot, it, None)
-        if not curit:
-            r['advice'] = '建议装备（槽位空着）' if it['id'] == best['id'] else '备件'
-        elif _sc(it) > _sc(curit):
-            r['advice'] = '建议换装（比身上的好）'
-        elif _sc(it) == _sc(curit):
-            r['advice'] = '备件（与身上同级，留着）'
+    equipped, spare = [], []
+    best = _pick_gear(slot, items, cur)
+    selected = best.get('id') if best else None
+    for it in sorted(items, key=lambda x: _equip_key(slot, x), reverse=True):
+        active = it['id'] == cur
+        row = _gear_row(slot, it, cond if active else None)
+        if active:
+            row['advice'] = ('保留（当前最优）' if selected == cur else
+                             '建议换装' if selected else '保持现状（无可用同流派替代）')
+            equipped.append(row)
         else:
-            r['advice'] = '可清理（同槽有更好的）'
-        spare_rows.append(r)
-    return eq_rows, spare_rows
+            row['advice'] = ('建议换装' if it['id'] == selected else '已损坏' if it.get('broken') else '闲置')
+            spare.append(row)
+    return equipped, spare
 
 
 def _sell_filter_for(tp):
@@ -1425,59 +1460,47 @@ def gear_snapshot(bot):
 
 
 def auto_equip():
-    """每槽位选「我有的最好的」（先按流派偏好 _slot_pref，再比品质），跨槽位统一排：
-    先列候选 → 主手拿最高分 → 副手拿剩下最高分 → 逐槽 POST 换装（避免把好武器留在副手）
-    """
-    snap_eq, snap_sp = [], []
-    changed = False
+    """逐槽检查西洋剑、盾和防具。失败或未核实换装时禁止本次卖装。"""
+    root = '/?s=Character&ss=eq'
+    taken, broken = set(), set()
+    _state.pop('worn_ids', None)
+    _state.pop('broken_ids', None)
+    _state.pop('gear', None)
     try:
-        eqhtml = _bot.req('/?s=Character&ss=eq')
-        slots = sorted(set(int(x) for x in re.findall(r'equip_slot=(\d+)', eqhtml)))
-        infos = []
-        broke = set()
-        all_cur = {}
+        slots = sorted({int(s) for s in re.findall(r'equip_slot=(\d+)', _bot.req(root))})
+        if not slots:
+            log('装备页无可识别的槽位，本轮不卖装备')
+            return False
         for slot in slots:
-            url = '/?s=Character&ss=eq&equip_slot=%d' % slot
+            url = root + '&equip_slot=%d' % slot
             html = _bot.req(url)
-            tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-            if not tok:
-                continue
-            items, cur, cond = _slot_items(html)
-            broke.update(it.get('id') for it in items if it.get('broken'))
-            _e, _sp = _gear_rows_for_slot(slot, items, cur, cond)
-            snap_eq.extend(_e)
-            snap_sp.extend(_sp)
-            if cur:
-                all_cur[cur] = slot
-            infos.append((slot, items, cur, cond, tok.group(1)))
-        if all_cur:
-            snap_sp = [r for r in snap_sp if not (r.get('id') in all_cur and all_cur[r['id']] != r['slot'])]
-        if broke:
-            _state['broken_ids'] = sorted(x for x in broke if x)
-        taken = {}
-        for slot, items, cur, cond, tok in infos:
-            cands = [it for it in items if it.get('id') not in taken]
-            if not cands:
-                continue
-            best = max(cands, key=lambda it: _equip_key(slot, it))
-            taken[best.get('id')] = slot
-            if best.get('id') != cur:
-                log('换装：槽位 %d -> %s' % (slot, (best.get('text') or '').strip()[:50]))
-                form = {'postoken': tok, 'equip_slot': str(slot),
-                        'action': 'equip', 'eqids[]': best['id']}
-                _bot.req('/?s=Character&ss=eq', method='POST', form=form)
-                changed = True
+            items, cur, _ = _slot_items(html)
+            if cur and cur != '0' and not any(x['id'] == cur for x in items):
+                log('槽位 %d 当前装备无法核实，取消后续清理' % slot)
+                return False
+            broken.update(x['id'] for x in items if x.get('broken'))
+            pick = _pick_gear(slot, items, cur, taken)
+            if pick and pick['id'] != cur:
+                tok = next((d.get('value') for d in _Fields(html).inputs if d.get('name') == 'postoken'), None)
+                if not tok:
+                    return False
+                _bot.req(root, method='POST', form={'postoken': tok, 'action':'equip',
+                         'equip_slot':str(slot), 'eqids[]':pick['id']})
+                _, cur, _ = _slot_items(_bot.req(url))
+                if cur != pick['id']:
+                    log('槽位 %d 换装未确认，本轮不卖装备' % slot)
+                    return False
+                log('换装：槽位 %d → %s' % (slot, _item_zh(pick.get('text') or '') or pick.get('text')))
+            if cur and cur != '0':
+                taken.add(cur)
+            if _stopping():
+                return False
+        _state['broken_ids'] = sorted(broken)
+        _state['worn_ids'] = sorted(taken)
+        return True
     except Exception as e:
-        log('换装失败: %s' % e)
-    if changed:
-        _state.pop('gear', None)
-        return
-    if snap_eq or snap_sp:
-        try:
-            _enrich_gear(snap_eq + snap_sp, _bot)
-        except Exception:
-            pass
-        _state['gear'] = {'ts': int(time.time()), 'equipped': snap_eq, 'spare': snap_sp}
+        log('换装失败，取消清理：%s' % str(e)[:80])
+        return False
 
 
 def _eh_get(url, timeout=30):
@@ -1538,167 +1561,140 @@ POTION_HP_ID = 11195   # Item Shop: Health Potion（50 CR）
 POTION_MP_ID = 11395   # Item Shop: Spirit/Mana Potion（100 CR）
 
 
+def _potion_counts(page):
+    bag = re.split(r'''Battle Slots|\bid\s*=\s*["']item_slots["']''', page or '', maxsplit=1, flags=re.I)[0]
+    tables = re.findall(r'<table\b[^>]*\bitemlist\b[^>]*>(.*?)</table>', bag, re.S | re.I)
+    section = text_of(' '.join(tables) if tables else bag)
+    pairs = re.findall(r'\b((?:Health|Mana|Spirit) (?:Potion|Draught))\s+([\d,]+)\b', section)
+    if not pairs and not (tables and re.search(r'id="item_\d+"', ' '.join(tables))):
+        return None
+    return {name: int(n.replace(',', '')) for name, n in pairs}
+
+
 def check_items():
-    """读物品页，检查关键回复药数量；不足就去 Item Shop 补货"""
+    """药水和饮剂分开计，余额不足或背包未读到不购买。"""
     try:
-        t = text_of(_bot.req('/?s=Character&ss=it'))
-        got = {}
-        for m in re.finditer(r'(Health Potion|Mana Potion|Spirit Potion|Health Draught|Mana Draught|Spirit Draught)\s+(\d+)', t):
-            got[m.group(1)] = int(m.group(2))
-        hp = got.get('Health Potion', 0) + got.get('Health Draught', 0)
-        mp = (got.get('Mana Potion', 0) + got.get('Spirit Potion', 0)
-              + got.get('Mana Draught', 0) + got.get('Spirit Draught', 0))
-        log('药品：血药 %d / 蓝药 %d' % (hp, mp))
-        cr = _state['stats'].get('credits') or 0
-        bought = False
-        n = 10 - hp
-        if hp < 5 and n > 0 and n * 50 <= _spend_budget():
-            if buy_item(POTION_HP_ID, n, 're'):
-                log('补货：Health Potion ×%d（%d CR）' % (n, n * 50))
-                bought = True
-        if bought:
-            time.sleep(0.5)
-            try:
+        url = '/?s=Character&ss=it'
+        got = _potion_counts(_bot.req(url))
+        if got is None:
+            log('未识别背包，跳过药水补货')
+            return {}
+        hp = got.get('Health Potion', 0)
+        log('药品：生命药水 %d / 生命饮剂 %d / 魔力药水 %d' % (
+            hp, got.get('Health Draught', 0), got.get('Mana Potion', 0)))
+        if hp < 3:
+            n = 5 - hp
+            if n * 50 > _spend_budget():
+                log('生命药水少于 3 瓶，本轮预算不足，未补货')
+            elif buy_item(POTION_HP_ID, n, 're'):
+                latest = _potion_counts(_bot.req(url)) or {}
+                if latest.get('Health Potion', 0) >= 5:
+                    log('补货确认：生命药水 ×%d' % n)
+                else:
+                    log('药水补货未确认，本轮不再提交')
                 _sync_stats(fetch_status())
-            except Exception:
-                pass
+                return latest
         return got
     except Exception as e:
-        log('读药品失败: %s' % e)
+        log('读药品失败：%s' % str(e)[:80])
         return {}
 
 
 def ensure_battle_items():
-    """把 Health Potion 放进战斗道具栏（Character→Item Inventory 的 Battle Slots 空槽），自动喝药的前提。
-    页面机制：selectionform POST slot=<槽号>&item=<物品id>（槽号 1..5/S1=101/N1=201），无 postoken。"""
+    url = '/?s=Character&ss=it'
+    def has_potion(page):
+        return bool(re.search(r'commit_slot\(\s*1\s*\)[^>]*>\s*<div\b[^>]*\bid=["\']item_%d["\']' % POTION_HP_ID, page or '', re.I))
     try:
-        html = _bot.req('/?s=Character&ss=it')
-        i = html.find('id="item_slots"')
-        if i < 0:
-            return False
-        seg = html[i:i + 5000]
-        if 'item_%d' % POTION_HP_ID in seg:
+        page = _bot.req(url)
+        if has_potion(page):
             return True
-        m = re.search(r'commit_slot\((\d+)\)"><div id="item_(\d+)"', seg)
-        if not m:
-            log('战斗道具栏没有空槽（5 个主槽都用光了），Health Potion 放不进去')
+        if not re.search(r'commit_slot\(\s*1\s*\)', page) or not (_potion_counts(page) or {}).get('Health Potion'):
+            log('未识别第 1 槽或没有可用生命药水，未替换')
             return False
-        slot = m.group(1)
-        _bot.req('/?s=Character&ss=it', method='POST', form=[('slot', slot), ('item', str(POTION_HP_ID))])
-        log('已把 Health Potion 放进战斗道具栏（槽位 %s），自动喝药生效' % slot)
-        return True
+        _bot.req(url, method='POST', form={'slot':'1', 'item':str(POTION_HP_ID)})
+        if has_potion(_bot.req(url)):
+            log('已确认战斗栏第 1 槽为生命药水')
+            return True
+        log('未确认第 1 槽生命药水，自动喝药可能无法生效')
     except Exception as e:
-        log('设置战斗道具栏失败: %s' % str(e)[:100])
-        return False
+        log('战斗道具栏设置失败：%s' % str(e)[:80])
+    return False
 
 
-def _market_sell_scraps():
-    """把背包里的废料（Scrap Cloth/Leather/Metal/Wood）按当前最高买单价挂市场卖掉，
-    再把 Market Balance 提现回账户；返回净得 CR（参考脚本做法）"""
-    total = 0
-    try:
-        it = _bot.req('/?s=Character&ss=it')
-        idmap = {}
-        for m in re.finditer(r'id="item_(\d+)"[^>]*>([^<]+)</div></td><td>(\d+)</td>', it):
-            idmap[m.group(2).strip()] = (m.group(1), int(m.group(3)))
-        for name in ('Scrap Cloth', 'Scrap Leather', 'Scrap Metal', 'Scrap Wood'):
-            if name not in idmap:
-                continue
-            iid, cnt = idmap[name]
-            if cnt <= 0:
-                continue
-            url = '/?s=Bazaar&ss=mk&screen=browseitems&filter=ma&itemid=%s' % iid
-            h = _bot.req(url)
-            mt = re.search(r'name="marketoken" value="([^"]+)"', h)
-            if not mt:
-                continue
-            # 最高买单价（Listed Buy Orders 第一行）；不要抓 autofill_from_buy_order（那是 Min Overbid 提示）
-            mp = re.search(r'Listed Buy Orders.*?Count Price Total\s+[\d,]+\s+([\d,]+)\s*C', text_of(h), re.S)
-            if not mp:
-                continue
-            price = int(mp.group(1).replace(',', ''))
-            _bot.req(url, method='POST', form={
-                'marketoken': mt.group(1), 'sellorder_batchcount': str(cnt),
-                'sellorder_batchprice': str(price), 'sellorder_update': 'Place Sell Order'})
-            log('卖废料：%s ×%d @ %d C' % (name, cnt, price))
-        # 市场余额提现回账户
-        h = _bot.req('/?s=Bazaar&ss=mk')
-        t = text_of(h)
-        mb = re.search(r'Market Balance ([\d,]+) C', t)
-        bal = int(mb.group(1).replace(',', '')) if mb else 0
-        mt = re.search(r'name="marketoken" value="([^"]+)"', h)
-        btn = re.search(r'<input[^>]*name="account_withdraw"[^>]*>', h)
-        if bal > 0 and mt and btn:
-            val = re.search(r'value="([^"]*)"', btn.group(0))
-            _bot.req('/?s=Bazaar&ss=mk', method='POST', form={
-                'marketoken': mt.group(1), 'account_amount': str(bal),
-                'account_withdraw': val.group(1) if val else '▲ Withdraw ▲'})
-            total = bal
-    except Exception as e:
-        log('卖废料失败: %s' % str(e)[:80])
-    return total
+def _armory_selection(html):
+    fields = _Fields(html).inputs
+    tok = next((f.get('value') for f in fields if f.get('name') == 'postoken'), None)
+    ids = {f['value'] for f in fields if f.get('name') == 'eqids[]' and
+           (f.get('value') or '').isdigit() and f.get('type', '').lower() != 'hidden'}
+    return tok, ids
+
+
+def _stopping():
+    return any(_stop.get(k) and v['running'] for k, v in _state['worlds'].items())
 
 
 def sell_junk():
-    """战后清理（整轮最后只跑一次）：只把「已损坏(❌)」且没穿在身上的装备拆成材料（残骸卖店），
-    还能穿的备件留着当替补（坏了才有得换）；废料挂市场按最高买单价卖掉 + 提现。"""
+    """只卖可选且未穿的装备。新授权单独存，不能把旧的拆坏装开关当成全卖许可。"""
+    opts = _state['options']
+    if not opts.get('auto_clean') or 'worn_ids' not in _state or _stopping():
+        return
+    full = opts.get('sell_all_spare') is True
+    worn = set(_state.pop('worn_ids'))
+    damaged = set(_state.pop('broken_ids', ()))
+    if not full and not damaged:
+        return
     try:
-        url = '/?s=Bazaar&ss=am&screen=salvage'
-        html = _bot.req(url)
-        tok = re.search(r'name="postoken"[^>]*value="([^"]*)"', html)
-        bid = set(_state.get('broken_ids') or [])
-        ids, keep = [], 0
-        for tr in re.findall(r'<tr[^>]*>.*?</tr>', html, re.S):
-            m = re.search(r'name="eqids\[\]"[^>]*value="(\d+)"', tr)
-            if not m:
-                continue
-            rid = m.group(1)
-            txt = strip_tags(tr)
-            if ('❌' in txt or '❌' in tr) or (rid in bid):
-                ids.append(rid)
-            else:
-                keep += 1
-        ids = sorted(set(ids))
+        before = fetch_status()
+        if before.get('credits') is None or before.get('in_battle'):
+            log('当前余额或战斗状态不明，跳过卖店')
+            return
+        _sync_stats(before)
+        url = '/?s=Bazaar&ss=am&screen=sell'
+        tok, ids = _armory_selection(_bot.req(url))
+        ids -= worn
+        if not full:
+            ids &= damaged
         if not tok or not ids:
-            log('拆装备：没有损坏的闲置装备可拆（留着 %d 件能用的当备件）' % keep)
-        else:
-            form = [('postoken', tok.group(1))] + [('eqids[]', i) for i in ids] + [('sell_salvage', 'on')]
-            resp = _bot.req(url, method='POST', form=form)
-            t = text_of(resp)
-            mcr = re.search(r'Sold the salvage remains for ([\d,]+) Credits?', t)
-            total = int(mcr.group(1).replace(',', '')) if mcr else 0
-            mats = re.findall(r'Acquired (\d+)x ([A-Z][A-Za-z\-]*(?: [A-Z][A-Za-z\-]*)*)', t)
-            mat_str = '、'.join('%s×%s' % (n.strip(), c) for c, n in mats)
-            if total:
-                add_drop('cr', 'Credits', total)
-                _cycle['cr'] += total
-            log('拆装备：%d 件已损坏的闲置装备 → 残骸卖店 +%s CR%s（%d 件能用的留着当备件）' % (
-                len(ids), total, ('，材料：' + mat_str) if mat_str else '', keep))
-        scrap_total = _market_sell_scraps()
-        if scrap_total:
-            add_drop('cr', 'Credits', scrap_total)
-            _cycle['cr'] += scrap_total
-            log('卖废料到账：+%s CR' % scrap_total)
+            log('卖店：没有符合条件的可售闲置装备')
+            return
+        if _stopping() or not opts.get('auto_clean') or (full and not opts.get('sell_all_spare')):
+            return
+        _bot.req(url, method='POST', form={'postoken':tok, 'eqids[]':sorted(ids)})
+        _state.pop('gear', None)
+        after = fetch_status()
+        _sync_stats(after)  # 余额账已记入当日及累计收入；这里只补本轮。
+        if after.get('credits') is None or after['credits'] <= before['credits']:
+            log('卖店到账未确认，不按标价记账，不重复提交')
+            return
+        delta = after['credits'] - before['credits']
+        _cycle['cr'] += delta
+        save_drops()
+        log('卖店提交 %d 件，余额增加 %d CR' % (len(ids), delta))
     except Exception as e:
-        log('拆装备失败: %s' % e)
+        log('卖店未确认，不重复提交：%s' % str(e)[:80])
 
 
 def do_bloodring(world='main'):
-    """浴血擂台：只在有鲜血令牌时打"""
-    w = _state['worlds'][world]
-    html = _bot.req('/?s=Battle&ss=rb')
-    cb = re.findall(r'init_battle\(\s*(\d+)\s*(?:,\s*(\d+))?', html)
-    if not cb:
-        log('浴血擂台：当前等级没有可打挑战')
-        return
-    aid = cb[0][0]
-    w['status'] = '浴血擂台 #%s' % aid
-    battle_html = enter_battle('/?s=Battle&ss=rb', html, aid)
+    """有可用令牌才由主流程调用；继承当时难度，不单独改档。"""
+    path = '/?s=Battle&ss=rb'
+    page = _bot.req(path)
+    choice = re.search(r'init_battle\(\s*(\d+)\s*[,)]', page)
+    if not choice:
+        log('浴血擂台：无可打挑战')
+        return False
+    if _stop.get(world) or _minutes_to_dawn() <= DAWN_HOLD_MIN:
+        return False
+    aid = choice[1]
+    _state['worlds'][world]['status'] = '浴血擂台 #%s' % aid
+    battle = enter_battle(path, page, aid)
     log('进入浴血擂台 #%s' % aid)
-    endhtml, logs = fight('/?s=Battle&ss=rb', battle_html, world)
+    _, logs = fight(path, battle, world)
     parse_results(logs)
-    for ln in logs[-5:]:
-        log('  ' + ln[:90])
+    if not _stop.get(world):
+        result = _outcome(logs)
+        _cycle['losses' if result == 'loss' else 'wins'] += 1
+        log('浴血擂台：%s' % ('失败' if result == 'loss' else '通关'))
+    return True
 
 
 # ---------- 页面解析 ----------
@@ -1780,18 +1776,28 @@ def parse_monsters(pane_html):
 def parse_results(lines):
     cr = ex = 0
     for ln in lines:
-        m = re.search(r'gain\s+([\d,]+)\s+Credit', ln)
-        if m:
-            cr += int(m.group(1).replace(',', ''))
-        m = re.search(r'gain\s+([\d,]+)\s+EXP', ln)
-        if m:
-            ex += int(m.group(1).replace(',', ''))
-        if re.search(r'dropped|Bonus!|You got|You obtained|You found', ln, re.I):
-            mm = re.search(r'\[(.+?)\]', ln)
-            name = mm.group(1) if mm else re.sub(r'\s+', ' ', ln)[:40]
-            name = ZH_NAMES.get(name, name)
-            kind = '装备' if re.search(r'(Staff|Sword|Shield|Armor|Helmet|Boots|Gloves|Gauntlet|Leg|Shoes|Cap|Pants|Mail|Plate|Robe|Cloth|Leather|Dagger|Axe|Spear|Bow)', name, re.I) else '材料'
-            add_drop(kind, name[:40], 1)
+        cash = re.search(r'gain\s+([\d,]+)\s+Credits?\b', ln, re.I)
+        if cash:
+            cr += int(cash[1].replace(',', ''))
+        xp = re.search(r'gain\s+([\d,]+)\s+EXP\b', ln, re.I)
+        if xp:
+            ex += int(xp[1].replace(',', ''))
+        if not re.search(r'dropped|Bonus!|You got|You obtained|You found', ln, re.I):
+            continue
+        bracket = re.search(r'\[(.+?)\]', ln)
+        raw = (bracket[1] if bracket else re.sub(r'\s+', ' ', ln)).strip()
+        money = re.fullmatch(r'([\d,]+)\s+Credits?', raw, re.I)
+        if money:
+            if not cash:
+                cr += int(money[1].replace(',', ''))
+            continue
+        if not bracket and (cash or xp):
+            continue
+        gear = re.search(r'\b(?:Staff|\w*Sword|Shield|Buckler|Armor|Helmet|Boots|Gloves|Gauntlets?|'
+                         r'Leggings|Greaves|Sabatons|Shoes|Cap|Pants|Mail|Robe|Cuirass|Breastplate|'
+                         r'Dagger|Rapier|Wakizashi|Club|Axe|Spear|Bow|Katana|Mace|Estoc|Scythe)\b', raw, re.I)
+        name = ZH_NAMES.get(raw) or _item_zh(raw) or raw
+        add_drop('装备' if gear else '材料', name[:40], 1)
     if cr:
         add_drop('cr', 'Credits', cr)
         _cycle['cr'] += cr
@@ -1844,6 +1850,7 @@ def fight(list_path, battle_html, world='main'):
     """AJAX 战斗循环：POST /json 提交攻击，直到结束；返回 (结束页html, 文本日志列表)"""
     w = _state['worlds'][world]
     token = None
+    _result['defeat'] = False
     m = re.search(r'var battle_token\s*=\s*"([^"]+)"', battle_html or '')
     if m:
         token = m.group(1)
@@ -1853,7 +1860,6 @@ def fight(list_path, battle_html, world='main'):
     logs = []
     turns = 0
     resp = None
-    _result['defeat'] = False
     potion_skill = _potion_skill_in(battle_html)
     hp_pct = _hp_pct_from_vitals(battle_html)
     potions_used = 0
@@ -1911,11 +1917,11 @@ def fight(list_path, battle_html, world='main'):
         if 'You are Victorious' in tl or 'Victorious' in tl:
             comp = resp.get('pane_completion') or ''
             if 'battle_continue' in comp or 'btcp' in comp:
-                # 还有下一轮：先把这一回合的 EXP/CR/掉落记账，再重新 GET 战斗页拿新 token
-                parse_results(logs)
+                # 若已到最终结算页，留给外层记账，避免重复。
                 nxt = _bot.req('/')
                 m2 = re.search(r'var battle_token\s*=\s*"([^"]+)"', nxt)
                 if m2:
+                    parse_results(logs)
                     token = m2.group(1)
                     logs = []
                     resp = None
@@ -1934,223 +1940,218 @@ def fight(list_path, battle_html, world='main'):
     return endhtml, logs
 
 
-def run_arena(world='main'):
+def _prepare(world):
+    """每场换装后再按开关维修、加点。"""
+    if _stop.get(world):
+        return False
+    equipped = auto_equip()
+    if not _stop.get(world) and _state['options'].get('auto_repair', False):
+        do_repair()
+    if not _stop.get(world) and _state['options'].get('auto_attr'):
+        do_attr()
+    return equipped and not _stop.get(world)
+
+
+def _outcome(logs):
+    if _result.get('defeat'):
+        return 'loss'
+    if any('Victorious' in line for line in logs):
+        return 'win'
+    raise RuntimeError('战斗结果未确认，停止本轮，不调档、不清理')
+
+
+def run_arena(world='main', single=False):
     w = _state['worlds'][world]
-    html = _bot.req('/?s=Battle&ss=ar')
-    ids = []
-    for m in re.finditer(r'init_battle\(\s*(\d+)\s*(?:,|\))', html):
-        if int(m.group(1)) not in ids:
-            ids.append(int(m.group(1)))
+    path = '/?s=Battle&ss=ar'
+    html = _bot.req(path)
+    ids = list(dict.fromkeys(int(i) for i in re.findall(r'init_battle\(\s*(\d+)\s*[,)]', html)))
     if not ids:
         w['status'] = '无可用竞技场'
-        if _totals.get('arena_day') == time.strftime('%Y-%m-%d', time.gmtime()):
-            log('竞技场：今日已打完（arena_day=%s），在冷却中' % _totals.get('arena_day'))
-        else:
-            log('竞技场：当前没有可打的挑战')
+        log('竞技场：当前没有可打的挑战')
         return
     log('竞技场可打: %s' % ids)
-    _cycle['arena_total'] = len(ids)
-    _ensure_arena_difficulty()
-    _aw = _al = _played = 0
+    day = time.strftime('%Y-%m-%d', time.gmtime())
+    _cycle['arena_total'] = _cycle['arena_left'] = len(ids)
+    if not single:
+        _ensure_arena_difficulty()
     for aid in ids:
         if _stop.get(world):
             break
         st = fetch_status()
         _sync_stats(st)
-        if st.get('stamina') is not None and st['stamina'] < MIN_STAMINA:
-            log('体力 %s < %s，停止竞技场' % (st['stamina'], MIN_STAMINA))
+        if st.get('stamina') is None or st['stamina'] < MIN_STAMINA:
+            log('体力不足或未知，停止竞技场')
             break
         w['status'] = '竞技场 #%d' % aid
-        do_repair()
-        page_html = _bot.req('/?s=Battle&ss=ar')
-        battle_html = enter_battle('/?s=Battle&ss=ar', page_html, aid)
+        _prepare(world)
+        if _stop.get(world):
+            break
+        page = _bot.req(path)
+        battle = enter_battle(path, page, aid)
         log('进入竞技场 #%d' % aid)
-        endhtml, logs = fight('/?s=Battle&ss=ar', battle_html, world)
+        _, logs = fight(path, battle, world)
         parse_results(logs)
-        _played += 1
-        if _result['defeat']:
-            w['arena_defeat'] = True
+        if _stop.get(world):
+            break
+        result = _outcome(logs)
+        _cycle['arena_played'] += 1
+        _cycle['arena_left'] -= 1
+        if result == 'loss':
             _cycle['losses'] += 1
             _cycle['arena_l'] += 1
-            _al += 1
-            log('竞技场失败（继续打剩下的挑战；全输才降档）')
-        elif any('Victorious' in l for l in logs):
-            w['arena_won'] = True
-            _cycle['wins'] += 1
-            _cycle['arena_w'] += 1
-            _aw += 1
+            if not single and _totals.get('arena_first_loss_day') != day:
+                _totals['arena_first_loss_day'] = day
+                save_totals()
+                changed = maybe_lower_difficulty()
+                save_totals()
+                log('竞技场当天首次失败：%s，继续剩余挑战' % ('已降一档' if changed else '未降档'))
         else:
             _cycle['wins'] += 1
             _cycle['arena_w'] += 1
-            _aw += 1
         for ln in logs[-6:]:
             log('  ' + ln[:90])
         w['round'] = 0
-    # 档位规则：全部打完且全胜 → 明天升一档；当天一场没赢（全输）→ 降一档；有胜有负 → 不动
-    if _played and _played == len(ids) and _aw == _played and not _al:
+        if single:
+            break
+    if (not single and not _stop.get(world) and _cycle['arena_w'] == len(ids)
+            and _totals.get('arena_first_loss_day') != day and _totals.get('arena_raised_day') != day):
         maybe_raise_difficulty()
-    elif _al and not _aw:
-        if maybe_lower_difficulty():
-            log('竞技场今天全输 → 降一档')
-        else:
-            log('竞技场今天全输 → 已是最低档')
-    elif _al and _aw:
-        log('竞技场有胜有负（%d 胜 %d 负）→ 档位不动' % (_aw, _al))
-    w['status'] = '竞技场完成'
-    _cycle['arena_played'] += _played
-    _cycle['arena_left'] = max(0, len(ids) - _played)
-    if _aw + _al:
+        _totals['arena_raised_day'] = day
+        save_totals()
+    w['status'] = '竞技场结束'
+    if _cycle['arena_played']:
         send_event('🏟 竞技场：今日可打 %d 场，已打 %d（胜 %d 负 %d），剩 %d 场' % (
-            len(ids), _played, _aw, _al, _cycle['arena_left']))
+            len(ids), _cycle['arena_played'], _cycle['arena_w'], _cycle['arena_l'], _cycle['arena_left']))
 
 
-def run_grindfest(world='main'):
+def run_grindfest(world='main', single=False):
     w = _state['worlds'][world]
-    _ensure_grind_difficulty()
-    for _ in range(30):
+    path = '/?s=Battle&ss=gr'
+    for _ in range(1 if single else 30):
         if _stop.get(world):
             break
+        if _minutes_to_dawn() <= DAWN_HOLD_MIN:
+            log('刷新前两小时不再开启压榨界')
+            w['status'] = '等 Dawn'
+            return
         st = fetch_status()
         _sync_stats(st)
-        if st.get('stamina') is not None and st['stamina'] <= _grind_floor():
-            log('体力 %s 已到下限 %d（min_stamina/竞技场保底），结束压榨界' % (st['stamina'], _grind_floor()))
+        if st.get('in_battle'):
+            raise RuntimeError('已有战斗，未另开压榨界')
+        if st.get('stamina') is None or st['stamina'] <= _grind_floor():
+            log('体力 %s，压榨界下限 %d，停止开战' % (st.get('stamina'), _grind_floor()))
             break
-        do_repair()
-        page_html = _bot.req('/?s=Battle&ss=gr')
-        if 'battle_token' in page_html:
-            battle_html = page_html
-            log('继续压榨界战斗')
-        else:
-            battle_html = enter_battle('/?s=Battle&ss=gr', page_html, 1)
-            log('进入压榨界')
-        _exp0 = _cycle['exp']
-        endhtml, logs = fight('/?s=Battle&ss=gr', battle_html, world)
+        _prepare(world)
+        if _stop.get(world) or _minutes_to_dawn() <= DAWN_HOLD_MIN:
+            break
+        top = _ensure_grind_difficulty()
+        if _stop.get(world):
+            break
+        page = _bot.req(path)
+        if 'battle_token' in page:
+            raise RuntimeError('已有战斗，未另开压榨界')
+        w['round'] = 0
+        w['status'] = '压榨界：%s' % DIFF_NAMES[top]
+        battle = enter_battle(path, page, 1)
+        log('进入压榨界（已确认最高档 %s）' % DIFF_NAMES[top])
+        before = _cycle['exp']
+        _, logs = fight(path, battle, world)
         parse_results(logs)
-        _dexp = _cycle['exp'] - _exp0
-        for ln in logs[-6:]:
-            log('  ' + ln[:90])
+        if _stop.get(world):
+            break
+        outcome = _outcome(logs)
         _cycle['gf_runs'] += 1
-        if _result['defeat']:
+        for line in logs[-6:]:
+            log('  ' + line[:90])
+        if outcome == 'loss':
             w['grind_defeat'] = True
             _cycle['losses'] += 1
             _cycle['gf_losses'] += 1
-            rndn = w.get('round') or 0
-            _cycle['gf_rounds_sum'] += rndn
-            if rndn and (not _cycle['gf_rounds_min'] or rndn < _cycle['gf_rounds_min']):
-                _cycle['gf_rounds_min'] = rndn
-            if rndn > _cycle['gf_rounds_max']:
-                _cycle['gf_rounds_max'] = rndn
-            _record_grind_diff(rndn)
-            _curd = _diff_num_of_name((_state['stats'].get('difficulty') or ''))
-            _avg = _grind_avg(_curd) if _curd else None
-            log('压榨界失败（Grindfest 1000 回合、必以倒下收尾，正常；死亡回合 %d，难度 %s 平均 %.0f，EXP +%d）' % (
-                rndn, (_state['stats'].get('difficulty') or '?'), _avg or 0, _dexp))
-            if rndn and _avg and rndn < _avg * 0.6:
-                w['short_deaths'] = (w.get('short_deaths') or 0) + 1
-                if w['short_deaths'] >= 2:
-                    log('压榨界连续 %d 场明显短于平时：装备偏弱，逐件检查换装/修装' % w['short_deaths'])
-                    do_repair()
-                    auto_equip()
-                    w['short_deaths'] = 0
-            else:
-                w['short_deaths'] = 0
+            rnd = w.get('round') or 0
+            _cycle['gf_rounds_sum'] += rnd
+            if rnd:
+                _cycle['gf_rounds_min'] = min(rnd, _cycle['gf_rounds_min'] or rnd)
+                _cycle['gf_rounds_max'] = max(rnd, _cycle['gf_rounds_max'])
+            _record_grind_diff(rnd)
         else:
             _cycle['wins'] += 1
             _cycle['gf_wins'] += 1
-            w['short_deaths'] = 0
+        log('压榨界%s（回合 %d，难度 %s，EXP +%d）' % (
+            '失败' if outcome == 'loss' else '通关', w.get('round') or 0,
+            DIFF_NAMES[top], _cycle['exp'] - before))
     w['status'] = '压榨界完成'
 
 
-def _cycle_pass(world='main'):
-    """跑一整轮：战前检查 → 竞技场 → 浴血擂台 → 压榨界 → 战后清理"""
+def _cycle_pass(world='main', single=False):
+    """单场按整轮顺序选第一个可打项，不改竞技场档，不清理。"""
     w = _state['worlds'][world]
-    w['round'] = 0
-    w['arena_won'] = False
-    w['arena_defeat'] = False
-    w['arena_lowered'] = False
-    w['grind_defeat'] = False
-    for _k, _v in _CYCLE_DEFAULTS.items():
-        _cycle[_k] = 0 if isinstance(_v, int) else ''
-    for _k in list(_cycle):
-        if _k not in _CYCLE_DEFAULTS:
-            _cycle.pop(_k, None)
+    w.update(round=0, grind_defeat=False)
+    _state.pop('repair_ordered', None)
+    _cycle.clear()
+    _cycle.update(_CYCLE_DEFAULTS)
+    _roll_drops()
     _bot.ensure()
     trigger_dawn()
     st = fetch_status()
     _sync_stats(st)
+    if _stop.get(world):
+        return
     if st.get('in_battle'):
-        log('检测到进行中的战斗（第 %s / %s 回合），继续打' % (st.get('battle_round'), st.get('battle_rounds')))
-        html = _bot.req('/?s=Battle&ss=ar')
-        endhtml, logs = fight('/?s=Battle&ss=ar', html, world)
+        log('检测到未结束的战斗，只继续当前场，不调整难度或清理')
+        path = '/?s=Battle&ss=ar'
+        _, logs = fight(path, _bot.req(path), world)
         parse_results(logs)
-        for ln in logs[-6:]:
-            log('  ' + ln[:90])
-        if _result['defeat']:
-            _cycle['losses'] += 1
-        else:
-            _cycle['wins'] += 1
-        try:
+        if not _stop.get(world):
+            _cycle['losses' if _outcome(logs) == 'loss' else 'wins'] += 1
             _sync_stats(fetch_status())
-        except Exception:
-            pass
-        do_repair()
-        auto_equip()
+            _prepare(world)
         w['status'] = '已停止'
         return
     log('状态：体力 %s / 等级 %s / 难度 %s / CR %s / 令牌 %s / 可用经验 %s' % (
         st.get('stamina'), st.get('level'), st.get('difficulty'),
         st.get('credits'), st.get('tokens'), st.get('exp')))
-    if st.get('stamina') is not None and st['stamina'] <= _grind_floor():
-        _today = time.strftime('%Y-%m-%d', time.gmtime())
-        if _totals.get('arena_day') != _today and (st.get('stamina') or 0) >= 2:
-            log('体力 %s 低于阈值，但今日竞技场未打（每日 08:00 刷新）→ 先打竞技场' % st.get('stamina'))
-            run_arena(world)
-            do_repair()
-            auto_equip()
-            _totals['arena_day'] = _today
-            save_totals()
-        if _totals.get('arena_day') == _today:
-            log('体力低于下限 %d（今日竞技场已打完，按 min_stamina %d）' % (_grind_floor(), MIN_STAMINA))
-        else:
-            log('体力低于下限 %d（min_stamina %d + 竞技场保底 %d）' % (
-                _grind_floor(), MIN_STAMINA, _grind_floor() - MIN_STAMINA))
+    if st.get('stamina') is None or st['stamina'] < MIN_STAMINA:
         w['status'] = '体力不足，跳过'
         return
-    log('战前检查：加点 / 修装备 / 药品 / 换装')
     check_items()
     ensure_battle_items()
-    auto_equip()
-    if _state['options'].get('auto_attr'):
-        do_attr()
-    else:
-        try:
-            _h = _bot.req('/?s=Character&ss=ch')
-            _rem = extract_num(_h, 'remaining_exp')
-            _c = min([x for x in (extract_num(_h, a + '_left') for a in ATTRS) if x] or [0])
-            if _rem and _c and _rem >= _c:
-                log('可加点：可用经验 %s（每点 %s），自动加点已关闭' % (_rem, _c))
-        except Exception as e:
-            log('加点检查失败: %s' % e)
-    do_repair()
-    run_arena(world)
-    _totals['arena_day'] = time.strftime('%Y-%m-%d', time.gmtime())
-    save_totals()
-    if not _stop.get(world):
+    if _stop.get(world):
+        return
+    run_arena(world, single=single)
+    if _stop.get(world):
+        return
+    if not single and not _cycle['arena_left']:
+        _totals['arena_day'] = time.strftime('%Y-%m-%d', time.gmtime())
+        save_totals()
+    if not (single and _cycle['arena_played']):
         st = fetch_status()
         _sync_stats(st)
+        if st.get('in_battle'):
+            raise RuntimeError('战斗未结束，停止新增挑战')
+        if _minutes_to_dawn() <= DAWN_HOLD_MIN:
+            w['status'] = '等 Dawn'
+            log('刷新前两小时：不再开启浴血擂台或压榨界')
+            _prepare(world)
+            return
+        did_ring = False
         if (st.get('tokens') or 0) > 0 and (st.get('stamina') or 0) > MIN_STAMINA:
-            log('有鲜血令牌 %s，进浴血擂台' % st['tokens'])
-            do_bloodring(world)
-            do_repair()
-        if not _stop.get(world) and (st.get('stamina') or 0) > _grind_floor():
-            run_grindfest(world)
-        do_repair()
-        auto_equip()
-        if _state['options'].get('auto_clean'):
-            sell_junk()
-        else:
-            log('自动清理已关闭，跳过卖垃圾')
-    w['status'] = '已停止'
+            _prepare(world)
+            if not _stop.get(world):
+                did_ring = do_bloodring(world)
+        if not _stop.get(world) and not (single and did_ring) and (st.get('stamina') or 0) > _grind_floor():
+            run_grindfest(world, single=single)
+    if _stop.get(world):
+        return
+    stats = fetch_status()
+    _sync_stats(stats)
+    if stats.get('in_battle'):
+        raise RuntimeError('战斗未结束，跳过清理')
+    ready = _prepare(world)
+    if (not single and ready and not _stop.get(world) and _state['options'].get('auto_clean')
+            and _cycle['wins'] + _cycle['losses'] > 0):
+        sell_junk()
+    if w['status'] != '等 Dawn':
+        w['status'] = '已停止'
 
 
 def _wait_stamina(world, need, poll=None):
@@ -2180,17 +2181,19 @@ def _wait_stamina(world, need, poll=None):
     return False
 
 
-def run_cycle(world='main'):
+def run_cycle(world='main', single=False):
     w = _state['worlds'][world]
+    if _stop.get(world):
+        w.update(running=False, status='已停止')
+        return
     w['running'] = True
     w['status'] = '运行中'
-    _stop[world] = False
-    loop_on = bool(CFG.get('auto_loop', True))
+    loop_on = not single and bool(CFG.get('auto_loop', True))
     zero = 0
     reported = False
     try:
         while True:
-            _cycle_pass(world)
+            _cycle_pass(world, single=single)
             _totals['cycles'] += 1
             _totals['wins'] += _cycle['wins']
             _totals['losses'] += _cycle['losses']
@@ -2201,7 +2204,7 @@ def run_cycle(world='main'):
                 reported = True
                 break
             if not loop_on:
-                send_report(world, error=err, reason='单轮完成（未开连续模式）')
+                send_report(world, error=err, reason='手动单场结束' if single else '单轮完成（未开连续模式）')
                 reported = True
                 break
             if w.get('status') == '等 Dawn':
@@ -2284,10 +2287,10 @@ def _worker():
         except queue.Empty:
             item = None
         if item:
-            aid, world = item
+            aid, world, single = item
             if aid in ACCOUNTS:
                 _use(aid)
-                run_cycle(world)
+                run_cycle(world, single=single)
                 _state['updated'] = int(time.time())
             last = time.time()
             continue
@@ -2343,9 +2346,10 @@ def _scheduler():
                     if not _a.get('enabled', True):
                         continue
                     if not any(x['running'] for x in _a['state']['worlds'].values()):
+                        _a['stop']['main'] = False
                         _a['state']['worlds']['main']['running'] = True
                         _a['state']['worlds']['main']['status'] = '排队中'
-                        _commands.put((_aid, 'main'))
+                        _commands.put((_aid, 'main', False))
                 log('定时任务：%s 自动执行（全部账号）' % (CFG.get('run_at') or '08:00'))
             time.sleep(30)
         except Exception:
@@ -2468,13 +2472,16 @@ td.qty{text-align:right}
       <div class="wrow"><span class="wstat" id="wst">已停止</span><span class="hint" id="wupd"></span></div>
       <div class="foot">
         <button class="btn green" id="btnStart">启动</button>
+        <button class="btn ghost" id="btnSingle" title="按顺序只打一场，不调整竞技场档位、不卖装备；压榨界仍用最高可用难度">手动单场</button>
         <button class="btn red" id="btnStop" disabled>停止</button>
         <button class="btn ghost" id="btnPush" title="立即把当前状态推送到消息">推送战报</button>
         <button class="btn ghost" id="btnRfsh" title="立刻去游戏读一次角色状态（体力/CR/经验）">刷新状态</button>
       </div>
-      <div class="swrow"><span>自动清理（拆解已损坏的闲置装备换 scrap，能用的备件留着）</span><button class="sw" id="sw-clean"><i></i></button></div>
-      <div class="swrow"><span>自动维修（只修品质 ≥ 设定下限的装备，下限在「设置」页；默认 中等 Average）</span><button class="sw" id="sw-repair"><i></i></button></div>
-      <div class="swrow"><span>自动加点</span><button class="sw" id="sw-attr"><i></i></button></div>
+      <div class="swrow"><span>自动清理（整轮完成后卖店，默认仅已损坏的闲置装备）</span><button class="sw" id="sw-clean"><i></i></button></div>
+      <div class="swrow"><span>自动清理时也卖掉全部完好备件（不可撤销）</span><button class="sw" id="sw-sellall"><i></i></button></div>
+      <div class="swrow"><span>自动维修（只修完全损坏的主副手和重甲，默认只用库存）</span><button class="sw" id="sw-repair"><i></i></button></div>
+      <div class="swrow"><span>允许另购维修用废料（按缺口再加 5 个，默认关闭）</span><button class="sw" id="sw-buyrepair"><i></i></button></div>
+      <div class="swrow"><span>自动加点（力量 → 耐力 → 灵巧 → 敏捷 → 智慧 → 智力，每加一点重新判断）</span><button class="sw" id="sw-attr"><i></i></button></div>
     </div>
   </div>
 
@@ -2526,7 +2533,7 @@ td.qty{text-align:right}
       <div class="sumrow"><span>未装备（背包里） <b id="g2-count">0</b> 件</span></div>
       <table><thead><tr><th style="width:64px;text-align:center">槽位</th><th>装备</th><th style="width:120px;text-align:center">类型</th><th style="width:112px;text-align:center">品质</th><th style="width:56px;text-align:center">耐久</th><th style="width:160px">建议</th><th style="width:84px;text-align:center">预计售价</th><th style="width:56px;text-align:center">出售</th></tr></thead>
       <tbody id="g2-body"></tbody></table>
-      <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">规则：同槽位 ≥2 件才「留好卖差」；只有 1 件就不卖。售价：背包里的取卖店实价（无≈），身上的不在卖店列表 → 用同批参考价（≈）</span></div>
+      <div class="foot"><button class="btn ghost" id="btnGear">刷新装备</button><span class="hint" style="margin-left:8px">主手西洋剑、副手盾牌；重甲不降级，同分保留身上装备。卖店范围以主页开关为准。售价：背包里的取卖店实价（无≈），身上的不在卖店列表 → 用同批参考价（≈）</span></div>
     </div>
   </section>
 
@@ -2540,8 +2547,7 @@ td.qty{text-align:right}
         <label>HV 请求代理（proxy）</label><input id="cfg-proxy" placeholder="http://127.0.0.1:8080">
         <label>e-hentai 代理（eh_proxy：Dawn 奖励 / GP 行情用）</label><input id="cfg-ehproxy" placeholder="http://127.0.0.1:8081">
         <label>体力阈值（min_stamina）</label><input id="cfg-min" type="number" min="0" max="99">
-        <label>自动维修品质下限（repair_min_q：只修 ≥ 该品质的装备）</label><select id="cfg-repairq"><option value="1">1 粗糙（Crude）</option><option value="2">2 普通（Fair）</option><option value="3">3 中等（Average）</option><option value="4">4 上等（Superior）</option><option value="5">5 精良（Exquisite）</option><option value="6">6 史诗（Magnificent）</option><option value="7">7 传奇（Legendary）</option><option value="8">8 无双（Peerless）</option></select>
-        <label>只修稀有档装备（repair_rare_only：仅 Phase / Shade / Power 档）</label><select id="cfg-repairrare"><option value="0">否（按上面的品质下限）</option><option value="1">是（只修稀有档）</option></select>
+        <div class="hint">本版维修只看完全损坏的主副手和重甲，不按品质筛选；旧版品质设置仍保留在配置文件中。</div>
         <label>花钱控制方式（spend_mode）</label><select id="cfg-spendmode" onchange="updSpendUi()"><option value="daily">按当天余额控制（daily：今天赚的 − 今天已花）</option><option value="total">按总余额控制（total：余额 − cr_floor）</option><option value="both">两者都看，取更严（both）</option></select>
         <label id="dailyfloor-label">当天余额保留线（daily_floor）</label><input id="cfg-dailyfloor" type="number" min="0" step="50">
         <label id="crfloor-label">总余额保留线（cr_floor）</label><input id="cfg-crfloor" type="number" min="0" step="50">
@@ -2599,10 +2605,11 @@ async function refresh(){
   $('v-diff').textContent=diffLabel(st.difficulty);$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
-  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场保底（按等级自动）：Lv '+a.arena.level+' 可打 '+a.arena.count+' 场 / '+a.arena.rounds+' 回合 ≈ '+a.arena.cost+' 体力 → 压榨界下限：今天未打竞技场时 = '+a.arena.min+'+'+a.arena.need+'='+a.arena.floor+'；今天打完后回到 '+a.arena.min+'，临近 8:00 自动抬回 '+a.arena.floor+'（按 1 点/小时倒推）';
-  if(a.gf&&a.gf.stats&&$('arena-hint')){const M={normal:1,hard:2,nightmare:3,hell:5,nintendo:10,iwbth:15,pfudor:20};const parts=Object.keys(a.gf.stats).map(k=>{const x=a.gf.stats[k];const avg=x.n?x.sum/x.n:0;return k+' 均'+Math.round(avg)+'回合×'+(M[k]||1)+'='+Math.round(avg*(M[k]||1));});if(parts.length)$('arena-hint').textContent+=' ｜ 压榨界难度评分：'+parts.join('；');}
-  $('btnStart').disabled=!!w.running;$('btnStop').disabled=!w.running;
+  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场：首败降一档，全胜升一档 ｜ 预留 '+a.arena.need+' 体力 ｜ 压榨界下限 '+a.arena.floor+'，每场只用最高可选难度 ｜ 刷新前两小时不进擂台和压榨界';
+  $('btnStart').disabled=$('btnSingle').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
+  $('sw-buyrepair').classList.toggle('on',d.options.repair_buy_extra===true);
+  $('sw-sellall').classList.toggle('on',d.options.sell_all_spare===true);
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);if($('sw-repair'))$('sw-repair').classList.toggle('on',d.options.auto_repair!==false);
   $('log').textContent=(d.logs||[]).join('\n');
   $('r-cyc').textContent=a.cycle?`胜负 ${a.cycle.wins}/${a.cycle.losses} · CR +${fmt(a.cycle.cr)} · EXP +${fmt(a.cycle.exp)} ｜ 掉落 ${a.cycle.drops||0}`:'-';
@@ -2634,7 +2641,7 @@ async function loadGp(force){
 async function loadCfg(){
  const c=await jget('/api/config');S.cfg=c;
  $('cfg-proxy').value=c.proxy||'';$('cfg-ehproxy').value=c.eh_proxy||'';
- $('cfg-min').value=c.min_stamina??70;$('cfg-repairq').value=String(c.repair_min_q??3);$('cfg-repairrare').value=c.repair_rare_only?'1':'0';$('cfg-crfloor').value=c.cr_floor??200;$('cfg-dailyfloor').value=c.daily_floor??0;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;$('cfg-runat').value=c.run_at||'08:00';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
+ $('cfg-min').value=c.min_stamina??70;$('cfg-crfloor').value=c.cr_floor??200;$('cfg-dailyfloor').value=c.daily_floor??0;$('cfg-spendmode').value=c.spend_mode||'daily';$('cfg-poll').value=c.poll_sec??300;$('cfg-runat').value=c.run_at||'08:00';updSpendUi();$('cfg-loop').value=(c.auto_loop===false)?'0':'1';
  const rd=c.riddle||{};$('cfg-riddle').value=rd.enabled?'1':'0';$('cfg-rbase').value=rd.base_url||'';$('cfg-rmodel').value=rd.model||'';
  $('cfg-rkey').value='';$('cfg-rkey').placeholder=c.riddle_key_set?'已设置，留空不改':'';
  const nf=c.notify||{};$('cfg-notify').value=nf.enabled?'1':'0';$('cfg-ntitle').value=nf.title||'';
@@ -2675,7 +2682,7 @@ function accRow(a){
 $('btnAccAdd').onclick=()=>{$('accList').appendChild(accRow({id:'',name:'',cookie_set:false}));};
 async function saveCfg(){
  const accs=[...$('accList').querySelectorAll('.accrow')].map(r=>({id:r.dataset.id,name:r.querySelector('.an').value.trim(),cookie:r.querySelector('.ac').value.trim(),enabled:r.querySelector('.aen').checked}));
- const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),repair_min_q:Number($('cfg-repairq').value||3),repair_rare_only:$('cfg-repairrare').value==='1',cr_floor:Number($('cfg-crfloor').value||200),daily_floor:Number($('cfg-dailyfloor').value||0),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),run_at:($('cfg-runat').value||'08:00'),
+ const b={proxy:$('cfg-proxy').value.trim(),eh_proxy:$('cfg-ehproxy').value.trim(),min_stamina:Number($('cfg-min').value||70),cr_floor:Number($('cfg-crfloor').value||200),daily_floor:Number($('cfg-dailyfloor').value||0),spend_mode:$('cfg-spendmode').value,poll_sec:Number($('cfg-poll').value||300),run_at:($('cfg-runat').value||'08:00'),
   auto_loop:$('cfg-loop').value==='1',accounts:accs,
   riddle:{enabled:$('cfg-riddle').value==='1',base_url:$('cfg-rbase').value.trim(),model:$('cfg-rmodel').value.trim()},
   notify:{enabled:$('cfg-notify').value==='1',title:$('cfg-ntitle').value.trim()},
@@ -2710,8 +2717,12 @@ document.querySelectorAll('.tabs button').forEach(t=>t.onclick=()=>{
   if(t.dataset.t==='gear')loadGear(false);
 });
 $('btnStart').onclick=()=>{const a=cur();if(a)jpost('/api/start',{acct:a.id,world:'main'}).then(refresh);};
+$('btnSingle').onclick=()=>{const a=cur();if(a&&confirm('只打一场：竞技场优先，其次浴血擂台（消耗令牌），再到压榨界（最高可选难度）。不卖装备。继续？'))jpost('/api/start',{acct:a.id,world:'main',single:true}).then(refresh);};
 $('btnStop').onclick=()=>{const a=cur();if(a)jpost('/api/stop',{acct:a.id,world:'main'}).then(refresh);};
 $('btnPush').onclick=()=>{const a=cur();if(a){jpost('/api/notify',{acct:a.id,world:'main'});$('btnPush').textContent='已排队';setTimeout(()=>$('btnPush').textContent='推送战报',1500);}};
+function extraSwitch(id,key,msg){$(id).onclick=async()=>{const b=$(id),v=!b.classList.contains('on');if(v&&!confirm(msg))return;b.disabled=true;try{await jpost('/api/options',{[key]:v});await refresh();}finally{b.disabled=false;}};}
+extraSwitch('sw-buyrepair','repair_buy_extra','启用后，自动维修时可花 CR 购买缺少的废料，每种多买 5 个。按每个 100 CR 估算并检查预算，确认允许？');
+extraSwitch('sw-sellall','sell_all_spare','确认启用？自动清理将直接出售全部可售闲置装备，包括完好备件，无法通过回滚脚本找回。');
 $('sw-clean').onclick=()=>{const b=$('sw-clean');b.classList.toggle('on');jpost('/api/options',{auto_clean:b.classList.contains('on')});};
 $('sw-attr').onclick=()=>{const b=$('sw-attr');b.classList.toggle('on');jpost('/api/options',{auto_attr:b.classList.contains('on')});};
 $('sw-repair').onclick=()=>{const b=$('sw-repair');b.classList.toggle('on');jpost('/api/options',{auto_repair:b.classList.contains('on')});};
@@ -2991,9 +3002,10 @@ class H(BaseHTTPRequestHandler):
                 self._json({'error': 'bad world'}, 400)
                 return
             if not a['state']['worlds'][world]['running']:
+                a['stop'][world] = False
                 a['state']['worlds'][world]['running'] = True
                 a['state']['worlds'][world]['status'] = '排队中'
-                _commands.put((a['id'], world))
+                _commands.put((a['id'], world, data.get('single') is True))
             self._json({'ok': True})
         elif self.path == '/api/stop':
             a = ACCOUNTS.get(data.get('acct') or '')
@@ -3102,7 +3114,7 @@ class H(BaseHTTPRequestHandler):
                 self._json({'error': str(e)[:200]}, 500)
         elif self.path == '/api/options':
             for k, v in data.items():
-                if isinstance(v, bool):
+                if k in OPTIONS and isinstance(v, bool):
                     OPTIONS[k] = v
             _save_options()
             self._json({'ok': True, 'options': dict(OPTIONS)})

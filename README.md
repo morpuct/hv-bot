@@ -1,7 +1,7 @@
 # hv-bot — HentaiVerse 自动战斗控制面板
 
 纯 HTTP（urllib）直连 HentaiVerse，不依赖浏览器/Playwright；单文件 `hv_panel.py`，只依赖 Python 标准库。
-自带 Web 面板：启动 / 停止、日志、掉落统计、CR 实时显示，每天 08:00（北京时间）自动跑一轮主世界。
+自带 Web 面板：启动 / 停止、日志、掉落统计、CR 实时显示，默认每天 08:00（北京时间）启动主世界，可用 `run_at` 修改；只跑一轮请关闭 `auto_loop`。
 
 ## 文件
 
@@ -51,10 +51,10 @@
 - `cookie`：登录 e-hentai 后 F12 的整个 Cookie 串。浏览器登录 e-hentai 后 F12 → 网络 → 任意请求的 `Cookie` 整串（HttpOnly，`document.cookie` 看不到）。HV 登录只认这个。
 - `proxy`：HTTP 代理；海外直连可留空。
 - `min_stamina`：体力低于此值就不开新战斗（默认 70，体力 60–99 是 Great 状态有 +100% 经验，阈值设 70 能保证整场打完都不会掉到 60 以下）。
-- `auto_loop`：默认 `true`。连续模式——一轮结束有 CR/EXP 收益就自动开下一轮；体力低于 `min_stamina` 时每 10 分钟看一次，等到回上来（1 点/小时）继续；连续无收益或手动停止才结束。
+- `auto_loop`：默认 `true`。连续模式——一轮结束有 CR/EXP 收益就自动开下一轮；体力低于 `min_stamina` 时按 `poll_sec` 设定的间隔检查，等到回上来（1 点/小时）继续；连续无收益或手动停止才结束。
 - `riddle`：可选。开了以后遇到 RiddleMaster 小马验证会用视觉模型（OpenAI 兼容 `/chat/completions`）自动作答；关着就空选提交。注意 EHWiki 说明谜题图可追溯到账号，是否外发自行判断。
 - `eh_proxy`：可选。e-hentai.org 请求（每日 Dawn 触发、GP 行情）单独走的代理，默认同 `proxy`。E-Hentai 对出口 IP 限速严，建议单独给 e-hentai 一个出口。
-- `notify`：可选。每天第一次跑完把当日战报 POST 到 webhook（当日已推过不重复；出错仍推；推送前自动脱敏）。内容：等级/难度/体力/CR、本轮与今日/累计收益、今日掉落、GP 估算（按 GP Exchange 24h 均价换算今日/持有/累计 CR 各可换多少 GP）、令牌/可用经验、难度变化、出错原因。任意 webhook 服务都行：POST JSON `{"title","text","message"}`。面板 `POST /api/notify` 可手动触发。
+- `notify`：可选。停机时把战报 POST 到 webhook，升级、难度变化或竞技场结算可另发事件。内容：等级/难度/体力/CR、本轮与今日/累计收益、今日掉落、GP 估算（按 GP Exchange 24h 均价换算今日/持有/累计 CR 各可换多少 GP）、令牌/可用经验、难度变化、出错原因。任意 webhook 服务都行：POST JSON `{"title","text","message"}`。面板 `POST /api/notify` 可手动触发。
 
 ## 运行
 
@@ -68,30 +68,18 @@ docker compose up -d
 
 打开 `http://<host>:18085`。镜像：`morpuct/hv-bot:latest`。
 
-## 每轮执行逻辑
+## 0.4.0 运行与升级
 
-1. 读状态（体力 / 等级 / 难度 / CR / 令牌 / 可用经验）
-2. 体力 < `min_stamina` → 跳过
-3. 战前：自动加点（`auto_attr`，默认开）、修装备（缺 scrap 会先去 Item Shop 按 100 CR/个 买）、检查回复药数量、换装
-4. 竞技场（`?s=Battle&ss=ar`）从低到高逐个打，打到失败或体力不足
-5. 有鲜血令牌且体力 >70 → 浴血擂台（`ss=rb`）
-6. 体力还有 → 压榨界（`ss=gr`）反复打，直到体力到阈值；战斗中弹 RiddleMaster 小马验证会自动处理并续打
-7. 战后：修理（缺 scrap 自动去 Item Shop 买）、换装、Salvage（拆解）Crude/Fair 低品质装备换 scrap（`auto_clean`）
-8. 结算解析（`gain N Credits` / `gain N EXP` / 掉落）写进当日统计，面板实时显示 CR
+升级前备份脚本、配置、掉落和累计统计。示例 Compose 将 `./hv-bot` 整目录挂到 `/app`，所以请将对应版本的 `hv_panel.py` 和 `items_zh.json` 放到挂载目录，保留原 `config.json`，不要用示例覆盖它。仅拉取镜像不会更新挂载中的代码。首次使用请先配置登录密码并限制面板访问范围。
 
-### 难度策略
+- **竞技场**：按记忆档开打，当天首次明确失败后降一档继续，全部打完且全胜才升档。浴血擂台沿用当时的游戏难度，有令牌且有可打挑战才进场。
+- **压榨界**：每场开打前检查最高可选难度，切换后读回确认，无法确认则停止开新场。胜负不影响竞技场档。预留竞技场所需体力，刷新前两小时不新开擂台或压榨界。
+- **手动单场**：按竞技场、浴血擂台、压榨界顺序选择第一个可打项。不会连打、卖装或改变竞技场记忆档。它是实战，仍会消耗体力、挑战次数或令牌，压榨界仍用最高可选档。
+- **换装与加点**：每场前和整轮结束检查。主手只换西洋剑、副手只换盾，穿重甲后不换回轻甲或布甲；同分保留当前装备。按力量、耐力、灵巧、敏捷、智慧、智力顺序选第一个能加的属性，每加一点重新判断，最多 40 点/次。
+- **生命药水**：与饮剂分开统计，少于 3 瓶时按预算补至 5 瓶；有库存时设置到战斗第 1 槽并复核，可能替换原槽物品。
+- **清理与维修**：`options.auto_clean` 开启后，整轮结束直接卖店，默认只卖损坏的闲置装备。若同时打开 `options.sell_all_spare`，**全部可售闲置装备（包括完好备件）也会卖掉，无法撤销**。`options.auto_repair` 默认关闭，开启后只修完全损坏的在用主副手、重甲。另开 `options.repair_buy_extra` 才允许在预算内购买缺少的废料并每种多买 5 个。
 
-- 竞技场整场打赢 → 难度升一档（封顶为当前等级在设置页已解锁的最高档）
-- 任何一场输（竞技场 / 压榨界 / 续打）→ 难度降一档；压榨界里输了降档后继续刷（已是最低档也继续刷）
-- 本版本难度：normal x1、hard x2、nightmare x3、hell x5、nintendo x10；iwbth x15（100 级解锁）、pfudor x20（200 级解锁）
-
-### 换装策略
-
-- 护甲槽（11 身体 / 12 腿 / 13 头 / 14 手 / 15 脚）：重甲（Plate / Chain / Reactive / Power）> 轻甲 > 布甲，同类型挑品质高
-- 主手（槽 1）：单手武器（Shortsword / Dagger / Axe / Wakizashi / Rapier / Club）优先
-- 副手（槽 2）：盾（Buckler / Kite Shield / Tower Shield / Force Shield）优先
-- 当前装备耐久 ≤20% 且槽里有别的 → 换另一件
-- 只跑主世界（Persistent），不做异世界
+离线测试（在源码目录）：`python3 -B -m unittest -q test_hv040`。测试不会连接游戏或加载部署中的配置。
 
 ## 面板 API
 
@@ -101,8 +89,8 @@ docker compose up -d
 | GET | `/api/state` | 状态：worlds / options / stats / logs |
 | GET | `/api/drops` | 今日掉落 + credits + exp |
 | GET | `/api/drops/export` | 导出 CSV |
-| POST | `/api/start` | body `{"world":"main"}` 启动一轮 |
-| POST | `/api/stop` | body `{"world":"main"}` |
+| POST | `/api/start` | 按 `acct` 和 `world` 启动；可附加 `"single":true` 只打一场 |
+| POST | `/api/stop` | 按 `acct` 和 `world` 停止 |
 | POST | `/api/options` | body `{"auto_clean":true,"auto_attr":true,...}` |
 | POST | `/api/drops/clear` | 清空今日统计 |
 | GET | `/api/reload` | 重启进程 |
@@ -113,7 +101,7 @@ docker compose up -d
 - 开局：GET `?s=Battle&ss=ar|rb|gr` → 读 `#initform` 隐藏字段 `initid` + `postoken` + `init_battle(id)` → POST 原 URL
 - 战斗回合：POST `/json`，`{"type":"battle","method":"action","token":...,"mode":"attack","target":N,"skill":0}`；`battle_token` 在战斗页 HTML 里 `var battle_token = "..."`，页面重载失效要重读
 - 战斗中任何 URL 都返回战斗页（只有 `battle_token`，没有 `#initform`）：此时不要走开局表单
-- 前先检查 scrap，缺了自动去 Item Shop 买（100 CR/个）再修；修理：POST `/?s=Bazaar&ss=am&screen=repair&filter=equipped`（`postoken` + `eqids[]`）
+- 补购废料需独立开启并核对预算；修理：POST `/?s=Bazaar&ss=am&screen=repair&filter=equipped`（`postoken` + `eqids[]`）
 - 卖装备：POST `/?s=Bazaar&ss=am&screen=sell`（`postoken` + `eqids[]`）
 - 难度：POST `/?s=Character&ss=se` with `difflevel=N`（先序列化页面其余表单字段）
 - 换装：POST `/?s=Character&ss=eq` with `postoken` + `equip_slot` + `action=equip` + `eqids[]`
