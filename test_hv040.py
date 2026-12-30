@@ -69,6 +69,7 @@ class Offline(unittest.TestCase):
 
     def test_grind_fails_closed(self):
         h = self.h
+        h._state['options']['grind_follow_arena'] = False
         h._bot.req.side_effect = None
         h._bot.req.return_value = '<input name="difflevel" value="1" checked><input name="difflevel" value="5">'
         h.set_difficulty = Mock(side_effect=RuntimeError('not confirmed'))
@@ -80,6 +81,7 @@ class Offline(unittest.TestCase):
 
     def test_grind_new_unlock_no_arena_override(self):
         h = self.h
+        h._state['options']['grind_follow_arena'] = False
         h._totals['arena_diff'] = 4
         h._bot.req.side_effect = None
         h._bot.req.return_value = '<input name="difflevel" value="5" checked>'
@@ -449,6 +451,7 @@ class Offline(unittest.TestCase):
 
     def test_unlock_during_grind_readback(self):
         h = self.h
+        h._state['options']['grind_follow_arena'] = False
         old = '<input name="difflevel" value="4" checked><input name="difflevel" value="5">'
         newer = '<input name="difflevel" value="5" checked><input name="difflevel" value="6">'
         h._bot.req.side_effect = [old, old, '', newer]
@@ -480,6 +483,7 @@ class Offline(unittest.TestCase):
 
     def test_switch_max_readback_and_persistent_arena(self):
         h = self.h
+        h._state['options']['grind_follow_arena'] = False
         old = '<input name="difflevel" value="4" checked><input name="difflevel" value="5">'
         new = '<input name="difflevel" value="4"><input name="difflevel" value="5" checked>'
         h._totals['arena_diff'] = 4

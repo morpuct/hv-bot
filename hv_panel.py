@@ -22,7 +22,7 @@ DROPS_PATH = HERE / 'drops.json'
 LOG_PATH = HERE / 'bot.log'
 PORT = int(os.environ.get('HV_PORT', '18085'))
 MIN_STAMINA = int(CFG.get('min_stamina', 70))
-VERSION = '0.4.0'
+VERSION = '0.4.1'
 
 # 竞技场表：(等级要求, 回合数) —— 来自 EHWiki Arena 页；玩家最多看到 14 个等级最高的可用挑战
 ARENA_TABLE = [(1, 2), (10, 4), (20, 6), (30, 8), (40, 10), (50, 12), (60, 15),
@@ -181,7 +181,7 @@ _state = {
     },
     'options': {'auto_clean': True, 'headless': True, 'tower': False,
                 'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': False,
-                'sell_all_spare': False, 'repair_buy_extra': False},
+                'sell_all_spare': False, 'repair_buy_extra': False, 'grind_follow_arena': True},
     'stats': {'stamina': None, 'level': None, 'difficulty': None, 'credits': None,
               'exp': None, 'tokens': None, 'ap': None},
     'updated': 0,
@@ -201,7 +201,7 @@ _cycle = dict(_CYCLE_DEFAULTS)
 
 OPTIONS = {'auto_clean': True, 'headless': True, 'tower': False,
            'headless_main': True, 'headless_isekai': False, 'auto_attr': True, 'auto_repair': False,
-                'sell_all_spare': False, 'repair_buy_extra': False}
+           'sell_all_spare': False, 'repair_buy_extra': False, 'grind_follow_arena': True}
 try:
     for _k, _v in (CFG.get('options') or {}).items():
         if _k in OPTIONS and isinstance(_v, bool):
@@ -1135,17 +1135,22 @@ def _ensure_arena_difficulty():
 
 
 def _ensure_grind_difficulty():
-    """只允许在本次开战时确认的最高可用难度进入压榨界。"""
+    """每场按开关取压榨界难度：跟随竞技场档（默认）或本等级最高可选档；无法确认就不开战。"""
+    follow = _state['options'].get('grind_follow_arena') is True
     html = _bot.req('/?s=Character&ss=se')
     avail = _avail_difficulties(html)
     if not avail:
-        raise RuntimeError('无法确认压榨界最高难度，未开战')
-    top = max(avail)
-    if get_difficulty(html) != top:
-        if set_difficulty(top) != top:
+        raise RuntimeError('无法确认压榨界可选难度，未开战')
+    cur = get_difficulty(html)
+    target = (_totals.get('arena_diff') or cur) if follow else max(avail)
+    if target is None or target not in avail:
+        raise RuntimeError('目标难度不可选，未进入压榨界')
+    if cur != target:
+        ceiling = set_difficulty(target)
+        if not follow and ceiling != target:
             raise RuntimeError('可选档位发生变化，未以旧难度开战')
-        log('压榨界：已确认最高可用档 %s' % DIFF_NAMES[top])
-    return top
+        log('压榨界：切到%s %s' % ('竞技场档位' if follow else '最高可用档', DIFF_NAMES.get(target, target)))
+    return target
 
 
 ARMOR_SLOTS = {11: 'body', 12: 'legs', 13: 'helmet', 14: 'hands', 15: 'feet'}
@@ -2053,7 +2058,7 @@ def run_grindfest(world='main', single=False):
         w['round'] = 0
         w['status'] = '压榨界：%s' % DIFF_NAMES[top]
         battle = enter_battle(path, page, 1)
-        log('进入压榨界（已确认最高档 %s）' % DIFF_NAMES[top])
+        log('进入压榨界（难度 %s，%s）' % (DIFF_NAMES.get(top, top), '竞技场档' if _state['options'].get('grind_follow_arena') is True else '最高档'))
         before = _cycle['exp']
         _, logs = fight(path, battle, world)
         parse_results(logs)
@@ -2472,11 +2477,12 @@ td.qty{text-align:right}
       <div class="wrow"><span class="wstat" id="wst">已停止</span><span class="hint" id="wupd"></span></div>
       <div class="foot">
         <button class="btn green" id="btnStart">启动</button>
-        <button class="btn ghost" id="btnSingle" title="按顺序只打一场，不调整竞技场档位、不卖装备；压榨界仍用最高可用难度">手动单场</button>
+        <button class="btn ghost" id="btnSingle" title="按顺序只打一场，不调整竞技场档位、不卖装备；压榨界按当前难度设置">手动单场</button>
         <button class="btn red" id="btnStop" disabled>停止</button>
         <button class="btn ghost" id="btnPush" title="立即把当前状态推送到消息">推送战报</button>
         <button class="btn ghost" id="btnRfsh" title="立刻去游戏读一次角色状态（体力/CR/经验）">刷新状态</button>
       </div>
+      <div class="swrow"><span>压榨界跟随竞技场难度（grind_follow_arena，关闭＝压榨界每场用本等级最高可选档）</span><button class="sw" id="sw-grind-follow"><i></i></button></div>
       <div class="swrow"><span>自动清理（整轮完成后卖店，默认仅已损坏的闲置装备）</span><button class="sw" id="sw-clean"><i></i></button></div>
       <div class="swrow"><span>自动清理时也卖掉全部完好备件（不可撤销）</span><button class="sw" id="sw-sellall"><i></i></button></div>
       <div class="swrow"><span>自动维修（只修完全损坏的主副手和重甲，默认只用库存）</span><button class="sw" id="sw-repair"><i></i></button></div>
@@ -2592,6 +2598,7 @@ var DIFF_ZH={normal:'普通',hard:'困难',nightmare:'噩梦',hell:'地狱',nint
 var DIFF_MULT={normal:1,hard:2,nightmare:3,hell:5,nintendo:10,iwbth:15,pfudor:20};
 function diffLabel(d){if(!d)return '-';var k=String(d).toLowerCase();if(DIFF_ZH[k])return DIFF_ZH[k]+'（'+d+'）×'+DIFF_MULT[k];return d;}
 function cur(){return S.accts.find(a=>a.id===S.sel)||S.accts[0]||null;}
+function grindPolicyLabel(a,opt){return opt.grind_follow_arena===true?'压榨界沿用竞技场档':'压榨界每场用最高可选档';}
 
 async function refresh(){
  try{
@@ -2605,11 +2612,12 @@ async function refresh(){
   $('v-diff').textContent=diffLabel(st.difficulty);$('v-exp').textContent=fmt(st.exp);$('v-tok').textContent=st.tokens??'-';
   $('wst').textContent=w.running?'运行中':(w.status||'已停止');$('wst').className='wstat'+(w.running?' run':'');
   $('wupd').textContent=a.updated?('更新于 '+new Date(a.updated*1000).toLocaleTimeString()):'';
-  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场：首败降一档，全胜升一档 ｜ 预留 '+a.arena.need+' 体力 ｜ 压榨界下限 '+a.arena.floor+'，每场只用最高可选难度 ｜ 刷新前两小时不进擂台和压榨界';
+  if(a.arena&&$('arena-hint'))$('arena-hint').textContent='竞技场：首败降一档，全胜升一档 ｜ 预留 '+a.arena.need+' 体力 ｜ 压榨界下限 '+a.arena.floor+'，'+grindPolicyLabel(a,d.options)+' ｜ 刷新前两小时不进擂台和压榨界';
   $('btnStart').disabled=$('btnSingle').disabled=!!w.running;$('btnStop').disabled=!w.running;
   document.querySelectorAll('.sw').forEach(x=>{});
   $('sw-buyrepair').classList.toggle('on',d.options.repair_buy_extra===true);
   $('sw-sellall').classList.toggle('on',d.options.sell_all_spare===true);
+  $('sw-grind-follow').classList.toggle('on',d.options.grind_follow_arena!==false);
   $('sw-clean').classList.toggle('on',d.options.auto_clean);$('sw-attr').classList.toggle('on',d.options.auto_attr);if($('sw-repair'))$('sw-repair').classList.toggle('on',d.options.auto_repair!==false);
   $('log').textContent=(d.logs||[]).join('\n');
   $('r-cyc').textContent=a.cycle?`胜负 ${a.cycle.wins}/${a.cycle.losses} · CR +${fmt(a.cycle.cr)} · EXP +${fmt(a.cycle.exp)} ｜ 掉落 ${a.cycle.drops||0}`:'-';
@@ -2717,12 +2725,13 @@ document.querySelectorAll('.tabs button').forEach(t=>t.onclick=()=>{
   if(t.dataset.t==='gear')loadGear(false);
 });
 $('btnStart').onclick=()=>{const a=cur();if(a)jpost('/api/start',{acct:a.id,world:'main'}).then(refresh);};
-$('btnSingle').onclick=()=>{const a=cur();if(a&&confirm('只打一场：竞技场优先，其次浴血擂台（消耗令牌），再到压榨界（最高可选难度）。不卖装备。继续？'))jpost('/api/start',{acct:a.id,world:'main',single:true}).then(refresh);};
+$('btnSingle').onclick=()=>{const a=cur();if(a&&confirm('只打一场：竞技场优先，其次浴血擂台（消耗令牌），再到压榨界（按当前难度设置）。不卖装备。继续？'))jpost('/api/start',{acct:a.id,world:'main',single:true}).then(refresh);};
 $('btnStop').onclick=()=>{const a=cur();if(a)jpost('/api/stop',{acct:a.id,world:'main'}).then(refresh);};
 $('btnPush').onclick=()=>{const a=cur();if(a){jpost('/api/notify',{acct:a.id,world:'main'});$('btnPush').textContent='已排队';setTimeout(()=>$('btnPush').textContent='推送战报',1500);}};
 function extraSwitch(id,key,msg){$(id).onclick=async()=>{const b=$(id),v=!b.classList.contains('on');if(v&&!confirm(msg))return;b.disabled=true;try{await jpost('/api/options',{[key]:v});await refresh();}finally{b.disabled=false;}};}
 extraSwitch('sw-buyrepair','repair_buy_extra','启用后，自动维修时可花 CR 购买缺少的废料，每种多买 5 个。按每个 100 CR 估算并检查预算，确认允许？');
 extraSwitch('sw-sellall','sell_all_spare','确认启用？自动清理将直接出售全部可售闲置装备，包括完好备件，无法通过回滚脚本找回。');
+$('sw-grind-follow').onclick=()=>{const b=$('sw-grind-follow');b.classList.toggle('on');jpost('/api/options',{grind_follow_arena:b.classList.contains('on')}).then(refresh);};
 $('sw-clean').onclick=()=>{const b=$('sw-clean');b.classList.toggle('on');jpost('/api/options',{auto_clean:b.classList.contains('on')});};
 $('sw-attr').onclick=()=>{const b=$('sw-attr');b.classList.toggle('on');jpost('/api/options',{auto_attr:b.classList.contains('on')});};
 $('sw-repair').onclick=()=>{const b=$('sw-repair');b.classList.toggle('on');jpost('/api/options',{auto_repair:b.classList.contains('on')});};
